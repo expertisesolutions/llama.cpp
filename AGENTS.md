@@ -1,5 +1,7 @@
 # Instructions for llama.cpp
 
+> **Expertise fork:** this repository is our fork. The official branch is `expertise-main` (the role `master` has upstream). Every change we run must be merged into it. Read [FORK.md](FORK.md) before you branch, merge, or build a server.
+
 AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
