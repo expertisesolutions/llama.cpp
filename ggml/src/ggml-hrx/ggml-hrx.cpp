@@ -671,6 +671,7 @@ static void ggml_backend_hrx_device_get_props(ggml_backend_dev_t dev, ggml_backe
         /* .buffer_from_host_ptr = */ false,
         /* .events               = */ true,
         /* .mmap_support         = */ true,
+        /* .copy_stream          = */ false,
         /* .fast_async_host_input = */ false,
     };
 }
