@@ -713,6 +713,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
 
+#if !defined(GGML_USE_HIP) // gdn-chunked.cu is NVIDIA-only (excluded in ggml-hip/CMakeLists.txt)
     // p100: the chunked prefill form (gdn-chunked.cu), scalar gate, S_v = 128
     if (!kda && !fuse_in && S_v == 128) {
         ggml_cuda_gdn_alt_args a = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
@@ -736,6 +737,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
             return;
         }
     }
+#endif // !defined(GGML_USE_HIP)
 
     if (src_pend) {
         GGML_ASSERT(!keep_rs);
