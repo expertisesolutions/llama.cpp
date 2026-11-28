@@ -28,6 +28,9 @@ RUN tar -x -f /tmp/src.tar -C /opt/llama.cpp && rm /tmp/src.tar
 
 RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
+# NCCL remains available for explicit experiments. On the P100 tensor-split
+# decode path, the P2P/butterfly route is the measured production default.
+ENV GGML_CUDA_ALLREDUCE=none
 
 RUN cmake -S . -B build \
     -DGGML_CUDA=ON \
