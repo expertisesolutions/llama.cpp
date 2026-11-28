@@ -16,13 +16,14 @@ The two builds differ only in build parameters:
 |---|---|---|
 | `CMAKE_CUDA_ARCHITECTURES` | 60 | 86 |
 | `GGML_RPC` | ON | OFF |
-| `GGML_CUDA_NCCL` | OFF | default |
+| `GGML_CUDA_NCCL` | ON | default |
+| `GGML_CUDA_ALLREDUCE` (runtime environment) | `none` | upstream default (`nccl` on Linux) |
 | `GGML_CUDA_FA_QUANTS` | all | default |
 | `LLAMA_BUILD_TESTS` | ON | ON |
 | Recipe | `deploy/p100/Dockerfile.cuda-12.p100-from-tree` | `deploy/3090/Containerfile.cuda-sm86.from-tree` |
 | Image name | `llama-p100-qwen4-mtp` | `llama-cuda-3090` |
 
-The P100 flags `GGML_CUDA_NCCL=OFF` and `GGML_CUDA_FA_QUANTS=all` are the same flags that the Kmic build uses. Both options exist in the CMake files of this tree.
+The P100 image compiles NCCL and keeps `GGML_CUDA_FA_QUANTS=all`. It defaults `GGML_CUDA_ALLREDUCE=none`: on the P100 tensor-split decode path, NCCL was measured 11-12 percent slower than the P2P/butterfly route. Set `GGML_CUDA_ALLREDUCE=nccl` explicitly for an NCCL experiment.
 
 `LLAMA_BUILD_TESTS=ON` builds `test-backend-ops`. The recipe runs `cmake --install`, and the runtime stage copies all of `/usr/local`, so `test-backend-ops` is in `/usr/local/bin` of both images. Use it to test the CUDA kernels on the real GPU, for example `test-backend-ops test -o MUL_MAT -b CUDA0`.
 
