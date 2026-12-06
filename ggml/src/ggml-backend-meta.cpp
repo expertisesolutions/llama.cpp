@@ -864,6 +864,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[9] == nullptr || src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -874,6 +876,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
         GGML_ASSERT(kv_split || kv_mirrored);
         GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        // optional f16 copies of K/V (ggml_flash_attn_ext_set_kv_f16): split like K/V
+        GGML_ASSERT(tensor->src[8] == nullptr || split_states_equal(src_ss[8], src_ss[1]));
+        GGML_ASSERT(tensor->src[9] == nullptr || split_states_equal(src_ss[9], src_ss[2]));
         return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
     };
 
@@ -1131,7 +1136,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_GET_ROWS_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
-            case GGML_OP_SET_ROWS: {
+            case GGML_OP_SET_ROWS:
+            case GGML_OP_KV_DEQ_ROWS: {
                 split_state = handle_set_rows(src_ss);
             } break;
             case GGML_OP_DIAG: {
@@ -2812,3 +2818,26 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
 }
+
+#ifdef GGML_META_TEST_HOOKS
+// TEST-ONLY, scratch builds only (never defined in production builds): read-only access to the per-device
+// child tensor of a meta tensor, so a test can inspect the physical slice each rank holds
+extern "C" {
+GGML_API size_t                     ggml_backend_meta_test_n_children(const struct ggml_tensor * tensor);
+GGML_API const struct ggml_tensor * ggml_backend_meta_test_child(const struct ggml_tensor * tensor, size_t index);
+}
+
+size_t ggml_backend_meta_test_n_children(const struct ggml_tensor * tensor) {
+    if (tensor == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return 0;
+    }
+    return ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+}
+
+const struct ggml_tensor * ggml_backend_meta_test_child(const struct ggml_tensor * tensor, size_t index) {
+    if (index >= ggml_backend_meta_test_n_children(tensor)) {
+        return nullptr;
+    }
+    return ggml_backend_meta_buffer_simple_tensor(tensor, index);
+}
+#endif // GGML_META_TEST_HOOKS

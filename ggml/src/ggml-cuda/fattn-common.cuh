@@ -75,6 +75,15 @@ using fattn_load_tile_t = void (*)(
     const T_src * __restrict__ KV, T_dst * __restrict__ tile_KV, const int D2, const int stride_KV,
     const int k_VKQ_0, const int i_sup, const int32_t * __restrict__ indices);
 
+// f16 copy of K (i == 8) or V (i == 9) given by ggml_flash_attn_ext_set_kv_f16
+// it equals only the contiguous stock conversion (d*q + (-8*d)); the non-contiguous one computes (q-8)*d,
+// which differs in the sign of zero, so a non-contiguous K/V keeps the stock conversion
+static inline const ggml_tensor * ggml_cuda_fattn_kv_f16_copy(const ggml_tensor * dst, const int i) {
+    GGML_ASSERT(i == 8 || i == 9);
+    const ggml_tensor * t = dst->src[i];
+    return t && ggml_is_contiguously_allocated(dst->src[i - 7]) ? t : nullptr;
+}
+
 struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t K;
     uintptr_t V;
@@ -96,6 +105,10 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
+    // the f16 scratch is reserved even when an f16 copy given by ggml_flash_attn_ext_set_kv_f16 replaces the
+    // conversion (the scratch is then unused): the op alloc size, and so the compute buffer layout, must not depend
+    // on the copy, because the CUDA fusion checks (ggml_cuda_check_fusion_memory_ranges) depend on tensor addresses
+    // and a fused kernel is not bit-identical to the unfused one, so a different layout changes the results
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
         data.K   = data.end;
@@ -1366,7 +1379,16 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    const ggml_tensor * K_f16_in = ggml_cuda_fattn_kv_f16_copy(dst, 8);
+    const ggml_tensor * V_f16_in = ggml_cuda_fattn_kv_f16_copy(dst, 9);
+
+    if (need_f16_K && K->type != GGML_TYPE_F16 && K_f16_in) {
+        GGML_ASSERT(K_f16_in->type == GGML_TYPE_F16 && ggml_are_same_shape(K_f16_in, K));
+        K_data = (const char *) K_f16_in->data;
+        nb11 = K_f16_in->nb[1];
+        nb12 = K_f16_in->nb[2];
+        nb13 = K_f16_in->nb[3];
+    } else if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -1402,7 +1424,13 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (need_f16_V && V->type != GGML_TYPE_F16 && V_f16_in) {
+        GGML_ASSERT(V_f16_in->type == GGML_TYPE_F16 && ggml_are_same_shape(V_f16_in, V));
+        V_data = (const char *) V_f16_in->data;
+        nb21 = V_f16_in->nb[1];
+        nb22 = V_f16_in->nb[2];
+        nb23 = V_f16_in->nb[3];
+    } else if (need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;

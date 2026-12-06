@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "KV_DEQ_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "kv_deq_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4146,6 +4150,46 @@ struct ggml_tensor * ggml_set_rows(
     return result;
 }
 
+// ggml_kv_deq_rows
+
+struct ggml_tensor * ggml_kv_deq_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c) {
+    GGML_ASSERT(a->type == GGML_TYPE_F16 && b->type == GGML_TYPE_Q4_0);
+    GGML_ASSERT(ggml_are_same_shape(a, b) && a->ne[2] == 1 && a->ne[3] == 1);
+    GGML_ASSERT(a->ne[0] > 0 && a->ne[0] % QK4_0 == 0);
+    GGML_ASSERT(ggml_is_contiguous_rows(a) && ggml_is_contiguous_rows(b));
+    // the backends read c[i] at i*sizeof(idx): a packed vector, every entry in [0, a->ne[1])
+    GGML_ASSERT(ggml_is_vector(c) && ggml_is_contiguous(c) && (c->type == GGML_TYPE_I64 || c->type == GGML_TYPE_I32));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+
+    result->op     = GGML_OP_KV_DEQ_ROWS;
+    result->src[0] = b;
+    result->src[1] = c;
+    result->src[2] = a;
+
+    return result;
+}
+
+void ggml_kv_deq_row_q4_0(const void * x, ggml_fp16_t * y, int64_t k) {
+    assert(k % QK4_0 == 0);
+
+    const block_q4_0 * b = (const block_q4_0 *) x;
+
+    for (int64_t ib = 0; ib < k/QK4_0; ib++) {
+        const float d  = GGML_FP16_TO_FP32(b[ib].d);
+        const float dm = -8*d;
+
+        for (int j = 0; j < QK4_0/2; ++j) {
+            y[ib*QK4_0 + j]           = GGML_FP32_TO_FP16(d * (b[ib].qs[j] & 0xF) + dm);
+            y[ib*QK4_0 + j + QK4_0/2] = GGML_FP32_TO_FP16(d * (b[ib].qs[j] >>  4) + dm);
+        }
+    }
+}
+
 // ggml_diag
 
 struct ggml_tensor * ggml_diag(
@@ -5645,6 +5689,21 @@ void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {
     ggml_flash_attn_ext_set_sinks(a, sinks);
+}
+
+void ggml_flash_attn_ext_set_kv_f16(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_f16,
+        struct ggml_tensor * v_f16) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    // src[5] kv_rows, src[6]/src[7] bias: the shadow is never combined with them
+    GGML_ASSERT(a->src[5] == NULL && a->src[6] == NULL && a->src[7] == NULL);
+    GGML_ASSERT(a->src[8] == NULL && a->src[9] == NULL);
+    GGML_ASSERT(k_f16->type == GGML_TYPE_F16 && v_f16->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_are_same_shape(k_f16, a->src[1]) && ggml_are_same_shape(v_f16, a->src[2]));
+
+    a->src[8] = k_f16;
+    a->src[9] = v_f16;
 }
 
 // deprecated

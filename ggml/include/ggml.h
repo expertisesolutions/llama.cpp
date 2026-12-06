@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_KV_DEQ_ROWS,
+
         GGML_OP_COUNT,
     };
 
@@ -1606,6 +1608,20 @@ extern "C" {
             struct ggml_tensor  * b,  // source
             struct ggml_tensor  * c); // row indices
 
+    // a F16 [n_embd, n_rows], b Q4_0 [n_embd, n_rows] (same shape, n_embd > 0 and a multiple of 32), c I64/I32 [n] contiguous
+    // every c[i] must be in [0, n_rows): CPU asserts it, CUDA traps. only the first occurrence of a repeated index writes
+    // for each i: row c[i] of a = row c[i] of b dequantized with the arithmetic of the CUDA q4_0 -> f16
+    // conversion, d*q + (-8*d) rounded once to f16 (not (q-8)*d: the two differ in the sign of zero)
+    // return view(a)
+    GGML_API struct ggml_tensor * ggml_kv_deq_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c);
+
+    // reference for ggml_kv_deq_rows: k values (multiple of 32) of q4_0 blocks x into y
+    GGML_API void ggml_kv_deq_row_q4_0(const void * x, ggml_fp16_t * y, int64_t k);
+
     GGML_API struct ggml_tensor * ggml_diag(
         struct ggml_context     * ctx,
         struct ggml_tensor      * a);
@@ -2319,6 +2335,14 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks),
             "use ggml_flash_attn_ext_set_sinks instead");
+
+    // optional f16 copies of K and V (same shape, same values as the f16 conversion of K and V)
+    // a backend that converts K/V to f16 may read them instead; the result must not change
+    // stored in src[8]/src[9]; not allowed together with kv_rows (src[5]) or a bias (src[6]/src[7])
+    GGML_API void ggml_flash_attn_ext_set_kv_f16(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_f16,
+            struct ggml_tensor * v_f16);
 
     // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
     // The bias is added after the KQ scaling.

@@ -442,6 +442,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_KV_DEQ_ROWS:
+            return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_Q4_0 &&
+                (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32) &&
+                ggml_is_contiguous(op->src[1]) && op->ne[0] > 0 && op->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
+                op->ne[2] == 1 && op->ne[3] == 1;
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));

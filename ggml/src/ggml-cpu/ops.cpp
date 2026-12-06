@@ -5712,6 +5712,32 @@ static void ggml_compute_forward_set_rows_impl(
     }
 }
 
+// ggml_compute_forward_kv_deq_rows
+
+void ggml_compute_forward_kv_deq_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // q4_0 cache
+    const ggml_tensor * src1 = dst->src[1]; // row indices
+
+    const int64_t n  = ggml_nelements(src1);
+    const int64_t dr = (n + params->nth - 1)/params->nth;
+    const int64_t i0 = dr*params->ith;
+    const int64_t i1 = std::min(i0 + dr, n);
+
+    auto index = [&](int64_t i) -> int64_t {
+        return src1->type == GGML_TYPE_I64 ? ((const int64_t *) src1->data)[i] : ((const int32_t *) src1->data)[i];
+    };
+    for (int64_t i = i0; i < i1; ++i) {
+        const int64_t r = index(i);
+        GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+        int64_t first = 0;
+        while (first < i && index(first) != r) { ++first; }
+        if (first != i) { continue; }
+        ggml_kv_deq_row_q4_0((const char *) src0->data + r*src0->nb[1], (ggml_fp16_t *) ((char *) dst->data + r*dst->nb[1]), dst->ne[0]);
+    }
+}
+
 void ggml_compute_forward_set_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

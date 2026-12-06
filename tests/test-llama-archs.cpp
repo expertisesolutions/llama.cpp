@@ -7,6 +7,16 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid.h"
+#ifdef GGML_META_TEST_HOOKS
+#include "../ggml/src/ggml-backend-impl.h"
+#include "ggml-cpu.h"
+#include <cctype>
+#include <cstdlib>
+#include <set>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -190,6 +200,13 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --kv-f16-shadow          Check the qwen4exp f16 K/V copy after restores through the host and device readers\n");
+    LOG("  --kv-f16-shadow-meta6 R  Test-only (GGML_META_TEST_HOOKS): six-rank Meta shadow restore with reader R = host|device|file\n");
+    LOG("  --meta6-devices D        Test-only, needs --kv-f16-shadow-meta6: fake (default, six CPU-backed fake ranks) or cuda\n");
+    LOG("                           (explicit opt-in: exactly six distinct physical CUDA devices, CUDA_VISIBLE_DEVICES = six\n");
+    LOG("                           GPU-<uuid>, fails closed otherwise)\n");
+    LOG("  --meta6-expect-pci L     Test-only, needs --kv-f16-shadow-meta6, required with cuda: six PCI bus ids, comma separated,\n");
+    LOG("                           in CUDA_VISIBLE_DEVICES order; 4- or 8-digit domain accepted, any other shape is malformed\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -259,6 +276,11 @@ struct kv_writer {
         gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
     }
 };
+
+// test-only fixture override for the six-rank Meta shadow test, 0 = keep the arch default
+static uint32_t g_fixture_n_embd = 0;
+static uint32_t g_fixture_n_head = 0;
+static uint32_t g_fixture_n_ff   = 0;
 
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
@@ -349,6 +371,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    }
+
+    if (g_fixture_n_embd != 0) {
+        n_embd = g_fixture_n_embd;
+    }
+    if (g_fixture_n_head != 0) {
+        n_head = g_fixture_n_head;
+    }
+    if (g_fixture_n_ff != 0) {
+        n_ff = g_fixture_n_ff;
     }
 
     uint32_t n_head_kv = n_head;
@@ -913,11 +945,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,
+        arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(arch == LLM_ARCH_ZAYA1 ? 2 : 4)); // ZAYA CCA convs have kernel 2
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
-    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        g_fixture_n_head != 0 ? uint32_t(2) : n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_KDA_SAFE_GATE,             true);
@@ -2014,6 +2047,1130 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// kv f16 shadow (LLAMA_KV_F16_SHADOW): the copy must equal the dequantized q4_0 cache in every cell whenever a graph runs.
+// A state restore writes the q4_0 rows through the real deferred readers of llama-context.cpp: llama_io_read_host
+// commits in its destructor (llama_state_seq_set_data), llama_io_read_device copies from the device save buffers in
+// its destructor (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE). Both run after the memory module has returned from state_read.
+// The restored rows land in cells that are moved (other than the saved ones) and reused (they hold older rows of
+// another sequence). The CPU flash attention ignores the copy, so the copy is checked directly, cell by cell.
+
+// cells whose f16 copy differs from the dequantized q4_0 row, over all layers with a copy, K and V; -1 if no layer has a copy
+static int64_t kv_f16_shadow_stale_cells(llama_kv_cache * kv) {
+    int64_t n_bad = 0;
+    bool any = false;
+    for (const uint32_t il : kv->get_layer_ids()) {
+        for (bool is_k : { true, false }) {
+            ggml_tensor * q = kv->get_kv_storage(il, is_k, false);
+            ggml_tensor * h = kv->get_kv_storage(il, is_k, true);
+            if (!q || !h) {
+                continue;
+            }
+            any = true;
+            std::vector<uint8_t>     qb(ggml_nbytes(q));
+            std::vector<ggml_fp16_t> hb(ggml_nelements(h)), rb(h->ne[0]);
+            ggml_backend_tensor_get(q, qb.data(), 0, qb.size());
+            ggml_backend_tensor_get(h, hb.data(), 0, ggml_nbytes(h));
+            for (int64_t r = 0; r < q->ne[1]; ++r) {
+                ggml_kv_deq_row_q4_0(qb.data() + r*q->nb[1], rb.data(), h->ne[0]);
+                n_bad += memcmp(rb.data(), hb.data() + r*h->ne[0], h->ne[0]*sizeof(ggml_fp16_t)) != 0;
+            }
+        }
+    }
+    return any ? n_bad : -1;
+}
+
+static int test_kv_f16_shadow(const size_t seed, const float stdev, const char * target_backend) {
+    // read once by the first cache constructor
+    // Set LLAMA_KV_F16_SHADOW=1 in the test environment.
+
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ true);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.kv_unified      = true;
+    ctx_params.type_k          = GGML_TYPE_Q4_0;
+    ctx_params.type_v          = GGML_TYPE_Q4_0;
+    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    llama_memory_t mem = llama_get_memory(lctx.get());
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
+    if (!hyb) {
+        throw std::runtime_error("qwen4exp memory is not hybrid");
+    }
+    llama_kv_cache * kv = hyb->get_mem_attn();
+
+    int n_fail = 0;
+    auto check = [&](bool ok, const char * what) {
+        LOG("kv-f16-shadow: %-72s %s\n", what, ok ? "OK" : "FAIL");
+        n_fail += !ok;
+    };
+
+    const uint32_t n_a = 16;
+    const std::vector<llama_token> a = get_tokens(n_a, n_vocab, seed);
+    const std::vector<llama_token> b = get_tokens(24, n_vocab, seed + 1);
+    const llama_token t_next = a[3];
+
+    // reference: the logits of t_next after a, decoded without any restore
+    std::vector<float> logits_ref;
+    {
+        llama_memory_clear(mem, true);
+        decode_range(lctx.get(), a.data(), n_a, 0, 0, false);
+        decode_range(lctx.get(), &t_next, 1, n_a, 0, true);
+        const float * l = llama_get_logits_ith(lctx.get(), 0);
+        logits_ref.assign(l, l + n_vocab);
+    }
+    check(kv_f16_shadow_stale_cells(kv) == 0, "copy active and consistent after plain decodes");
+
+    for (const llama_state_seq_flags flags : { (llama_state_seq_flags) 0, (llama_state_seq_flags) LLAMA_STATE_SEQ_FLAGS_ON_DEVICE }) {
+        const char * reader = flags ? "device reader" : "host reader";
+        char what[128];
+
+        // save sequence 0 = a, in cells [0, n_a)
+        llama_memory_clear(mem, true);
+        decode_range(lctx.get(), a.data(), n_a, 0, 0, false);
+        std::vector<uint8_t> blob(llama_state_seq_get_size_ext(lctx.get(), 0, flags));
+        if (blob.empty() || llama_state_seq_get_data_ext(lctx.get(), blob.data(), blob.size(), 0, flags) != blob.size()) {
+            throw std::runtime_error("failed to save sequence 0");
+        }
+
+        // sequence 1 fills cells [0, 24) with other rows, then only 4 of them stay used: the restore must go to
+        // cells [4, 4 + n_a), which hold old sequence 1 rows and are not the saved cells
+        llama_memory_clear(mem, true);
+        decode_range(lctx.get(), b.data(), 24, 0, 1, false);
+        llama_memory_seq_rm(mem, 1, -1, -1);
+        decode_range(lctx.get(), b.data(), 4, 0, 1, false);
+        snprintf(what, sizeof(what), "%s: consistent before the restore", reader);
+        check(kv_f16_shadow_stale_cells(kv) == 0, what);
+
+        if (llama_state_seq_set_data_ext(lctx.get(), blob.data(), blob.size(), 0, flags) != blob.size()) {
+            throw std::runtime_error("failed to restore sequence 0");
+        }
+        const llama_kv_cells & cells = kv->get_cells(0);
+        bool moved = true;
+        for (uint32_t i = 0; i < n_a; ++i) {
+            moved = moved && cells.seq_has(i + 4, 0);
+        }
+        snprintf(what, sizeof(what), "%s: restored into moved, reused cells", reader);
+        check(moved && cells.seq_has(0, 1) && !cells.seq_has(0, 0), what);
+
+        // the reader has committed. the copy of the restored cells is rebuilt before the next graph, not inside
+        // the restore: there the q4_0 rows were not written yet
+        const int64_t stale = kv_f16_shadow_stale_cells(kv);
+        snprintf(what, sizeof(what), "%s: copy pending after commit (%lld stale cells)", reader, (long long) stale);
+        check(stale > 0, what);
+
+        decode_range(lctx.get(), &t_next, 1, n_a, 0, true);
+        const float * l = llama_get_logits_ith(lctx.get(), 0);
+        const std::vector<float> logits(l, l + n_vocab);
+        snprintf(what, sizeof(what), "%s: consistent in every cell after the next decode", reader);
+        check(kv_f16_shadow_stale_cells(kv) == 0, what);
+        const double err = nmse(logits_ref, logits);
+        snprintf(what, sizeof(what), "%s: logits after restore vs reference, nmse %.2e", reader, err);
+        check(err < 1e-6, what);
+    }
+
+    // failed restore (truncated blob, host reader): the cells of the sequence are zeroed, the copy follows
+    {
+        llama_memory_clear(mem, true);
+        decode_range(lctx.get(), a.data(), n_a, 0, 0, false);
+        std::vector<uint8_t> blob(llama_state_seq_get_size(lctx.get(), 0));
+        llama_state_seq_get_data(lctx.get(), blob.data(), blob.size(), 0);
+        decode_range(lctx.get(), b.data(), 8, 0, 1, false);
+        blob.resize(blob.size() - 7);
+        const size_t n_read = llama_state_seq_set_data(lctx.get(), blob.data(), blob.size(), 0);
+        check(n_read == 0, "truncated restore fails");
+        decode_range(lctx.get(), b.data() + 8, 1, 8, 1, true);
+        check(kv_f16_shadow_stale_cells(kv) == 0, "consistent in every cell after a failed restore and a decode");
+    }
+
+    LOG("kv-f16-shadow: %s\n", n_fail == 0 ? "all checks passed" : "FAILED");
+    return n_fail == 0 ? 0 : 1;
+}
+#ifdef GGML_META_TEST_HOOKS
+// TEST-ONLY (scratch builds with -DGGML_META_TEST_HOOKS): six-rank tensor-split Meta f16 K/V shadow restore check.
+// Six fake non-host devices compute on the CPU backend but own separate non-host buffers, so the real Meta device,
+// Meta buffers and per-rank child tensors are used. The children are read directly from their own memory.
+
+extern "C" {
+size_t                     ggml_backend_meta_test_n_children(const struct ggml_tensor * tensor);
+const struct ggml_tensor * ggml_backend_meta_test_child(const struct ggml_tensor * tensor, size_t index);
+}
+
+static constexpr int META6_N_RANKS = 6;
+
+struct meta6_rank {
+    std::string                      name;
+    struct ggml_backend_buffer_type  buft;
+    struct ggml_backend_device       dev;
+    size_t                           n_set = 0;
+    size_t                           n_get = 0;
+};
+
+struct meta6_buf {
+    meta6_rank * rank;
+    void       * data;
+    size_t       size;
+};
+
+static meta6_rank g_meta6[META6_N_RANKS];
+
+static meta6_rank * meta6_rank_of(ggml_backend_buffer_t buffer) {
+    return ((meta6_buf *) buffer->context)->rank;
+}
+
+static void meta6_buf_free(ggml_backend_buffer_t buffer) {
+    meta6_buf * b = (meta6_buf *) buffer->context;
+    free(b->data);
+    delete b;
+}
+
+static void * meta6_buf_get_base(ggml_backend_buffer_t buffer) {
+    return ((meta6_buf *) buffer->context)->data;
+}
+
+static void meta6_buf_memset(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    meta6_rank_of(buffer)->n_set += size;
+    memset((char *) tensor->data + offset, value, size);
+}
+
+static void meta6_buf_set(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    meta6_rank_of(buffer)->n_set += size;
+    memcpy((char *) tensor->data + offset, data, size);
+}
+
+static void meta6_buf_get(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    meta6_rank_of(buffer)->n_get += size;
+    memcpy(data, (const char *) tensor->data + offset, size);
+}
+
+static void meta6_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    meta6_buf * b = (meta6_buf *) buffer->context;
+    memset(b->data, value, b->size);
+}
+
+static const ggml_backend_buffer_i meta6_buf_iface = {
+    /* .free_buffer     = */ meta6_buf_free,
+    /* .get_base        = */ meta6_buf_get_base,
+    /* .init_tensor     = */ nullptr,
+    /* .memset_tensor   = */ meta6_buf_memset,
+    /* .set_tensor      = */ meta6_buf_set,
+    /* .get_tensor      = */ meta6_buf_get,
+    /* .set_tensor_2d   = */ nullptr,
+    /* .get_tensor_2d   = */ nullptr,
+    /* .cpy_tensor      = */ nullptr,
+    /* .clear           = */ meta6_buf_clear,
+    /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
+};
+
+static const char * meta6_buft_name(ggml_backend_buffer_type_t buft) {
+    return ((meta6_rank *) buft->context)->name.c_str();
+}
+
+static ggml_backend_buffer_t meta6_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    const size_t padded = GGML_PAD(std::max<size_t>(size, 1), 64);
+    meta6_buf * b = new meta6_buf { (meta6_rank *) buft->context, aligned_alloc(64, padded), size };
+    GGML_ASSERT(b->data != nullptr);
+    memset(b->data, 0, padded);
+    return ggml_backend_buffer_init(buft, meta6_buf_iface, b, size);
+}
+
+static size_t meta6_buft_alignment(ggml_backend_buffer_type_t) { return 32; }
+static bool   meta6_buft_is_host  (ggml_backend_buffer_type_t) { return false; }
+
+static const ggml_backend_buffer_type_i meta6_buft_iface = {
+    /* .get_name            = */ meta6_buft_name,
+    /* .alloc_buffer        = */ meta6_buft_alloc,
+    /* .alloc_buffer_n      = */ nullptr,
+    /* .get_alignment       = */ meta6_buft_alignment,
+    /* .get_max_size        = */ nullptr,
+    /* .get_alloc_size      = */ nullptr,
+    /* .get_alloc_size_n    = */ nullptr,
+    /* .is_host             = */ meta6_buft_is_host,
+};
+
+static const char * meta6_dev_name(ggml_backend_dev_t dev) { return ((meta6_rank *) dev->context)->name.c_str(); }
+static void meta6_dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) { *free = *total = size_t(16) << 30; }
+static enum ggml_backend_dev_type meta6_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+
+static void meta6_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    props->name        = meta6_dev_name(dev);
+    props->description = meta6_dev_name(dev);
+    props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+    props->device_id   = nullptr;
+    meta6_dev_memory(dev, &props->memory_free, &props->memory_total);
+    props->caps = { false, false, false, false, false };
+}
+
+static ggml_backend_t meta6_dev_init(ggml_backend_dev_t dev, const char *) {
+    ggml_backend_t be = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(be, 2);
+    be->device = dev;
+    return be;
+}
+
+static ggml_backend_buffer_type_t meta6_dev_buft(ggml_backend_dev_t dev) { return &((meta6_rank *) dev->context)->buft; }
+
+static bool meta6_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
+    return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+}
+
+static bool meta6_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    return buft == meta6_dev_buft(dev) || ggml_backend_buft_is_host(buft);
+}
+
+static const ggml_backend_device_i meta6_dev_iface = {
+    /* .get_name             = */ meta6_dev_name,
+    /* .get_description      = */ meta6_dev_name,
+    /* .get_memory           = */ meta6_dev_memory,
+    /* .get_type             = */ meta6_dev_type,
+    /* .get_props            = */ meta6_dev_props,
+    /* .init_backend         = */ meta6_dev_init,
+    /* .get_buffer_type      = */ meta6_dev_buft,
+    /* .get_host_buffer_type = */ nullptr,
+    /* .buffer_from_host_ptr = */ nullptr,
+    /* .supports_op          = */ meta6_dev_supports_op,
+    /* .supports_buft        = */ meta6_dev_supports_buft,
+    /* .offload_op           = */ nullptr,
+    /* .event_new            = */ nullptr,
+    /* .event_free           = */ nullptr,
+    /* .event_synchronize    = */ nullptr,
+};
+
+static std::vector<ggml_backend_dev_t> meta6_devices() {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    std::vector<ggml_backend_dev_t> res;
+    for (int j = 0; j < META6_N_RANKS; ++j) {
+        meta6_rank & r = g_meta6[j];
+        r.name = "FAKEGPU" + std::to_string(j);
+        r.buft = { meta6_buft_iface, &r.dev, &r };
+        r.dev  = { meta6_dev_iface, ggml_backend_dev_backend_reg(cpu), &r };
+        res.push_back(&r.dev);
+    }
+    return res;
+}
+
+// ---- device selection ------------------------------------------------------------------------------------------
+// fake: the six FAKEGPU ranks above (CPU compute, separate non-host buffers)
+// cuda: explicit opt-in, six distinct physical CUDA devices; every precondition below fails closed (rc 2), there is
+//       no fallback to the fake ranks or to fewer devices
+
+static constexpr int META6_RC_FATAL = 2; // setup / guard failure, no byte comparison was trusted
+
+// "00000000:04:00.0" (nvidia-smi) and "0000:04:00.0" (cudaDeviceGetPCIBusId) -> "0000:04:00.0"
+// strict: domain exactly 4 or 8 hex digits (the 8-digit form folds to the low 32 bits), bus and device exactly 2
+// hex digits, function exactly 1 hex digit; any other shape is malformed and rejected ("")
+static std::string meta6_norm_pci(const std::string & in) {
+    std::string t;
+    for (const char c : in) {
+        if (!isspace((unsigned char) c)) {
+            t += (char) tolower((unsigned char) c);
+        }
+    }
+    if (t.find("-v") != std::string::npos) {
+        return "";
+    }
+    const size_t c1 = t.find(':');
+    const size_t c2 = t.find(':', c1 == std::string::npos ? 0 : c1 + 1);
+    if (c1 == std::string::npos || c1 == 0 || c2 == std::string::npos || t.find(':', c2 + 1) != std::string::npos) {
+        return "";
+    }
+    const std::string dom   = t.substr(0, c1);
+    const std::string bus   = t.substr(c1 + 1, c2 - c1 - 1);
+    const std::string devfn = t.substr(c2 + 1);
+    const size_t dot = devfn.find('.');
+    if (dot != 2) {
+        return "";
+    }
+    const std::string dev = devfn.substr(0, 2);
+    const std::string fn  = devfn.substr(3);
+    if (fn.size() != 1 || bus.size() != 2 || (dom.size() != 4 && dom.size() != 8)) {
+        return "";
+    }
+    const auto all_hex = [](const std::string & s) {
+        for (const char c : s) {
+            if (!isxdigit((unsigned char) c)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!all_hex(dom) || !all_hex(bus) || !all_hex(dev) || !all_hex(fn)) {
+        return "";
+    }
+    // dom is a named backing string that outlives the call, so end (which points into it) is still valid here
+    char * end = nullptr;
+    const unsigned long d = strtoul(dom.c_str(), &end, 16);
+    if (end == nullptr || *end != '\0') {
+        return "";
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%04lx:%s:%s.%s", d, bus.c_str(), dev.c_str(), fn.c_str());
+    return buf;
+}
+
+static std::vector<std::string> meta6_split(const std::string & s) {
+    std::vector<std::string> res;
+    size_t p = 0;
+    while (true) {
+        const size_t q = s.find(',', p);
+        std::string item = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        item.erase(0, item.find_first_not_of(" \t"));
+        item.erase(item.find_last_not_of(" \t") + 1);
+        res.push_back(item);
+        if (q == std::string::npos) {
+            return res;
+        }
+        p = q + 1;
+    }
+}
+
+struct meta6_setup {
+    bool                            cuda = false;
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<std::string>        pci;   // cuda only: PCI bus id of rank j, checked against the operator's list
+    std::vector<std::string>        uuid;  // cuda only: CUDA_VISIBLE_DEVICES entry j
+    std::string                     error; // non-empty: setup failed closed
+};
+
+static meta6_setup meta6_select(const std::string & mode, const std::string & expect_pci) {
+    meta6_setup s;
+    if (mode == "fake") {
+        if (!expect_pci.empty()) {
+            s.error = "--meta6-expect-pci is only valid with --meta6-devices cuda";
+            return s;
+        }
+        s.devs = meta6_devices();
+        return s;
+    }
+    if (mode != "cuda") {
+        s.error = "--meta6-devices must be fake or cuda, got '" + mode + "'";
+        return s;
+    }
+    s.cuda = true;
+
+    // physical selection is by UUID, made by the operator; the test only accepts exactly six distinct UUIDs
+    const char * cvd = getenv("CUDA_VISIBLE_DEVICES");
+    if (cvd == nullptr) {
+        s.error = "cuda mode needs CUDA_VISIBLE_DEVICES = six GPU-<uuid> entries";
+        return s;
+    }
+    s.uuid = meta6_split(cvd);
+    std::set<std::string> uuids(s.uuid.begin(), s.uuid.end());
+    bool uuid_ok = s.uuid.size() == META6_N_RANKS && uuids.size() == META6_N_RANKS;
+    for (const auto & u : s.uuid) {
+        uuid_ok = uuid_ok && u.rfind("GPU-", 0) == 0 && u.size() > 4;
+    }
+    if (!uuid_ok) {
+        s.error = std::string("CUDA_VISIBLE_DEVICES must hold exactly six distinct GPU-<uuid> entries, got '") + cvd + "'";
+        return s;
+    }
+
+    const std::vector<std::string> want_raw = expect_pci.empty() ? std::vector<std::string>() : meta6_split(expect_pci);
+    std::vector<std::string> want;
+    for (const auto & p : want_raw) {
+        want.push_back(meta6_norm_pci(p));
+    }
+    std::set<std::string> want_set(want.begin(), want.end());
+    if (want.size() != META6_N_RANKS || want_set.size() != META6_N_RANKS || want_set.count("") != 0) {
+        s.error = "cuda mode needs --meta6-expect-pci with six distinct PCI bus ids in CUDA_VISIBLE_DEVICES order, got '" + expect_pci + "'";
+        return s;
+    }
+
+    if (getenv("GGML_CUDA_DEVICES") != nullptr) {
+        s.error = "GGML_CUDA_DEVICES is set: virtual CUDA devices are not distinct physical devices";
+        return s;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (reg == nullptr) {
+        s.error = "no CUDA backend registry in this build";
+        return s;
+    }
+    const size_t n_dev = ggml_backend_reg_dev_count(reg);
+    if (n_dev != META6_N_RANKS) {
+        s.error = "CUDA registry exposes " + std::to_string(n_dev) + " devices, need exactly " + std::to_string(META6_N_RANKS);
+        return s;
+    }
+    std::set<std::string> seen;
+    for (int j = 0; j < META6_N_RANKS; ++j) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, j);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        const std::string name = ggml_backend_dev_name(dev);
+        const std::string pci  = props.device_id ? meta6_norm_pci(props.device_id) : "";
+        if (name != "CUDA" + std::to_string(j) || props.type != GGML_BACKEND_DEVICE_TYPE_GPU || pci.empty() || !seen.insert(pci).second) {
+            s.error = "CUDA device " + std::to_string(j) + " (" + name + ", pci '" + (props.device_id ? props.device_id : "null") +
+                "') is not a distinct physical GPU device";
+            return s;
+        }
+        if (pci != want[j]) {
+            s.error = "rank " + std::to_string(j) + ": " + name + " is at pci " + pci + ", expected " + want[j];
+            return s;
+        }
+        s.devs.push_back(dev);
+        s.pci.push_back(pci);
+    }
+    return s;
+}
+
+// META6_SELFTEST=pci: pure-string table for meta6_norm_pci, runs without any device. A parser regression must
+// change the exit code: any mismatch (or META6_PCI_INVERT, which forces one) fails closed with S98.
+static int meta6_selftest_pci(const std::string & reader) {
+    struct Case { const char * in; const char * want; };
+    static const Case cases[] = {
+        // 4- and 8-digit domains are both accepted; the 8-digit form folds to the low 32 bits
+        { "0000:04:00.0",      "0000:04:00.0" },
+        { "00000000:04:00.0",  "0000:04:00.0" },
+        { "00000001:84:01.2",  "0001:84:01.2" },
+        { "0000FFFF:09:00.5",  "00ff:09:00.5" },
+        { " 0000:04:00.A ",    "0000:04:00.a" },
+        // malformed shapes are rejected
+        { "",                  "" },
+        { ":04:00.0",          "" },
+        { "0000:04:00",        "" },
+        { "0000:04:0.0",       "" },
+        { "0000:04:00.00",     "" },
+        { "00:04:00.0",        "" },
+        { "00001:04:00.0",     "" },
+        { "000000000:04:00.0", "" },
+        { "000g:04:00.0",      "" },
+        { "0000:4:00.0",       "" },
+        { "0000::00.0",        "" },
+        { "0000:04:00.0:9",    "" },
+        { "0000:zz:00.0",      "" },
+        { "0000:04:00.x",      "" },
+        { "0000:04:00.0-v1",   "" },
+    };
+    const bool invert = getenv("META6_PCI_INVERT") != nullptr;
+    int n_bad = 0;
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        const std::string got = meta6_norm_pci(cases[i].in);
+        bool ok = got == cases[i].want;
+        if (invert && i == 0) {
+            ok = !ok;
+        }
+        n_bad += !ok;
+        LOG("meta6[%s] pci-selftest %02zu: '%s' -> '%s' (want '%s') %s\n", reader.c_str(), i + 1, cases[i].in,
+            got.c_str(), cases[i].want, ok ? "OK" : "MISMATCH");
+    }
+    if (n_bad != 0) {
+        LOG("meta6[%s] FATAL S98: pci selftest: %d of %zu cases mismatched\n", reader.c_str(), n_bad, std::size(cases));
+        return META6_RC_FATAL;
+    }
+    LOG("meta6[%s] RESULT: pci selftest, %zu cases, 0 failed: all checks passed\n", reader.c_str(), std::size(cases));
+    return 0;
+}
+
+// ---- synchronized per-child readback --------------------------------------------------------------------------
+// every byte comes from ggml_backend_tensor_get on the CHILD tensor (its own buffer's get_tensor: memcpy for the fake
+// ranks, cudaMemcpyAsync D2H + stream sync for CUDA), after llama_synchronize; child->data is never dereferenced
+
+struct meta6_layer {
+    uint32_t il;
+    bool     is_k;
+    const ggml_tensor * q[META6_N_RANKS];
+    const ggml_tensor * h[META6_N_RANKS];
+};
+
+// whole child tensors of one moment: snap[layer][rank]
+struct meta6_child_bytes {
+    std::vector<uint8_t> q;
+    std::vector<uint8_t> h;
+};
+using meta6_snap = std::vector<std::vector<meta6_child_bytes>>;
+
+static std::vector<uint8_t> meta6_get(const ggml_tensor * c) {
+    std::vector<uint8_t> res(ggml_nbytes(c));
+    ggml_backend_tensor_get(c, res.data(), 0, res.size());
+    return res;
+}
+
+static meta6_snap meta6_snapshot(llama_context * lctx, const std::vector<meta6_layer> & layers) {
+    llama_synchronize(lctx);
+    meta6_snap s(layers.size(), std::vector<meta6_child_bytes>(META6_N_RANKS));
+    for (size_t li = 0; li < layers.size(); ++li) {
+        for (int j = 0; j < META6_N_RANKS; ++j) {
+            s[li][j].q = meta6_get(layers[li].q[j]);
+            if (layers[li].h[j]) {
+                s[li][j].h = meta6_get(layers[li].h[j]);
+            }
+        }
+    }
+    return s;
+}
+
+// one stored row of one rank: q4_0 bytes and f16 shadow bytes (empty when there is no shadow).
+// Fail closed: returns false, leaving r untouched, when the cell is outside the child's own height (ne[1])
+// or when the row slice would read past the snapshot extent (the bytes actually read from the child).
+struct meta6_row {
+    std::vector<uint8_t> q;
+    std::vector<uint8_t> h;
+};
+
+static bool meta6_row_of(const meta6_snap & s, const std::vector<meta6_layer> & layers, size_t li, int j, uint32_t cell, meta6_row & r) {
+    const ggml_tensor * q = layers[li].q[j];
+    if (!q || cell >= (uint32_t) q->ne[1]) {
+        return false;
+    }
+    const size_t qb = ggml_row_size(q->type, q->ne[0]);
+    if ((size_t) cell*q->nb[1] + qb > s[li][j].q.size()) {
+        return false;
+    }
+    const uint8_t * pq = s[li][j].q.data() + (size_t) cell*q->nb[1];
+    r.q.assign(pq, pq + qb);
+    if (const ggml_tensor * h = layers[li].h[j]) {
+        if (cell >= (uint32_t) h->ne[1]) {
+            return false;
+        }
+        const size_t hb = ggml_row_size(h->type, h->ne[0]);
+        if ((size_t) cell*h->nb[1] + hb > s[li][j].h.size()) {
+            return false;
+        }
+        const uint8_t * ph = s[li][j].h.data() + (size_t) cell*h->nb[1];
+        r.h.assign(ph, ph + hb);
+    }
+    return true;
+}
+
+// shadow row == CPU reference dequant of the q4 row; *max_ulp gets the largest f16 bit distance seen
+static bool meta6_shadow_ok(const meta6_row & r, int64_t ne0, int * max_ulp) {
+    std::vector<ggml_fp16_t> d(ne0);
+    ggml_kv_deq_row_q4_0(r.q.data(), d.data(), ne0);
+    if (r.h.size() != d.size()*sizeof(ggml_fp16_t)) {
+        return false;
+    }
+    const ggml_fp16_t * h = (const ggml_fp16_t *) r.h.data();
+    bool ok = true;
+    for (int64_t i = 0; i < ne0; ++i) {
+        if (d[i] != h[i]) {
+            ok = false;
+            if (max_ulp) {
+                *max_ulp = std::max(*max_ulp, std::abs((int) d[i] - (int) h[i]));
+            }
+        }
+    }
+    return ok;
+}
+
+static bool meta6_nonzero(const std::vector<uint8_t> & v) {
+    return std::any_of(v.begin(), v.end(), [](uint8_t x) { return x != 0; });
+}
+
+static int test_kv_f16_shadow_meta6(const size_t seed, const float stdev, const std::string & reader,
+        const std::string & dev_mode, const std::string & expect_pci) {
+    // check ids are stable: the runner compares the exact set of failed ids and the exact number of checks
+    int n_fail = 0;
+    int n_check = 0;
+    auto check = [&](const char * id, bool ok, const std::string & what) {
+        LOG("meta6[%s] %s: %-92s %s\n", reader.c_str(), id, what.c_str(), ok ? "OK" : "FAIL");
+        n_fail += !ok;
+        n_check++;
+        return ok;
+    };
+    auto fatal = [&](const char * id, const std::string & why) {
+        LOG("meta6[%s] FATAL %s: %s (%d checks before, %d failed)\n", reader.c_str(), id, why.c_str(), n_check, n_fail);
+        return META6_RC_FATAL;
+    };
+    const std::string kRowOob = "snapshot row out of bounds (child height or snapshot extent), refusing to compare bytes";
+
+    if (reader != "host" && reader != "device" && reader != "file") {
+        return fatal("S00", "reader must be host, device or file, got '" + reader + "'");
+    }
+    // test-only guard self checks: the guard must fire, a selftest run can never pass
+    const char * selftest_env = getenv("META6_SELFTEST");
+    const std::string selftest = selftest_env ? selftest_env : "";
+    if (!selftest.empty() && selftest != "setup" && selftest != "placement" && selftest != "pci") {
+        return fatal("S00", "META6_SELFTEST must be setup, placement or pci, got '" + selftest + "'");
+    }
+    // pure-string parser self check, no devices needed: every case must match, a mismatch fails closed (S98)
+    if (selftest == "pci") {
+        return meta6_selftest_pci(reader);
+    }
+
+    const meta6_setup sel = meta6_select(dev_mode, expect_pci);
+    if (!sel.error.empty()) {
+        return fatal("S01", "device selection failed closed: " + sel.error);
+    }
+    LOG("meta6[%s] info: seed %zu, devices %s, selftest '%s'\n", reader.c_str(), seed, dev_mode.c_str(), selftest.c_str());
+    for (int j = 0; j < META6_N_RANKS; ++j) {
+        LOG("meta6[%s] info: rank %d -> %s%s%s%s%s\n", reader.c_str(), j, ggml_backend_dev_name(sel.devs[j]),
+            sel.cuda ? " pci " : "", sel.cuda ? sel.pci[j].c_str() : "", sel.cuda ? " uuid " : "", sel.cuda ? sel.uuid[j].c_str() : "");
+    }
+
+    // six KV heads of 64 (two q4_0 blocks each), one head per rank on an equal split
+    g_fixture_n_embd = 384;
+    g_fixture_n_head = 6;
+    g_fixture_n_ff   = 1536;
+
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, sel.devs, LLAMA_SPLIT_MODE_TENSOR);
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 2;
+    ctx_params.n_threads_batch = 2;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_seq_max       = 3;
+    ctx_params.kv_unified      = true;
+    ctx_params.type_k          = GGML_TYPE_Q4_0;
+    ctx_params.type_v          = GGML_TYPE_Q4_0;
+    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        return fatal("S02", "failed to create llama context");
+    }
+    llama_memory_t mem = llama_get_memory(lctx.get());
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
+    if (!hyb) {
+        return fatal("S02", "qwen4exp memory is not hybrid");
+    }
+    llama_kv_cache * kv = hyb->get_mem_attn();
+
+    // the real tensor-split layout: every cache tensor is a Meta tensor with six children, child j on device j
+    std::vector<meta6_layer> layers;
+    bool has_shadow = true;
+    bool all_meta = true, layout_ok = true, map_ok = true;
+    for (const uint32_t il : kv->get_layer_ids()) {
+        for (bool is_k : { true, false }) {
+            meta6_layer l = { il, is_k, {}, {} };
+            const ggml_tensor * q = kv->get_kv_storage(il, is_k, false);
+            const ggml_tensor * h = kv->get_kv_storage(il, is_k, true);
+            has_shadow = has_shadow && h != nullptr;
+            const std::string tag = "layer " + std::to_string(il) + (is_k ? " K" : " V");
+            if (ggml_backend_meta_test_n_children(q) != META6_N_RANKS || (h && ggml_backend_meta_test_n_children(h) != META6_N_RANKS)) {
+                LOG("meta6[%s] info: %s: not a six-child Meta tensor (q %zu, h %zu)\n", reader.c_str(), tag.c_str(),
+                    ggml_backend_meta_test_n_children(q), h ? ggml_backend_meta_test_n_children(h) : (size_t) 0);
+                all_meta = false;
+                continue;
+            }
+            int64_t ne0 = 0;
+            std::string slices;
+            for (int j = 0; j < META6_N_RANKS; ++j) {
+                l.q[j] = ggml_backend_meta_test_child(q, j);
+                l.h[j] = h ? ggml_backend_meta_test_child(h, j) : nullptr;
+                if (!l.q[j] || (h && !l.h[j])) {
+                    all_meta = false;
+                    continue;
+                }
+                ne0 += l.q[j]->ne[0];
+                layout_ok = layout_ok && l.q[j]->type == GGML_TYPE_Q4_0 && l.q[j]->ne[0] == 64 &&
+                    l.q[j]->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0 && l.q[j]->ne[1] == q->ne[1] &&
+                    (!l.h[j] || (l.h[j]->type == GGML_TYPE_F16 && l.h[j]->ne[0] == l.q[j]->ne[0] && l.h[j]->ne[1] == q->ne[1]));
+                // physical mapping: the child lives in a non-host buffer of rank j's own buffer type and device
+                for (const ggml_tensor * c : { l.q[j], l.h[j] }) {
+                    if (!c) {
+                        continue;
+                    }
+                    ggml_backend_buffer_type_t buft = c->buffer ? ggml_backend_buffer_get_type(c->buffer) : nullptr;
+                    map_ok = map_ok && buft != nullptr && c->view_src == nullptr &&
+                        buft == ggml_backend_dev_buffer_type(sel.devs[j]) &&
+                        ggml_backend_buft_get_device(buft) == sel.devs[j] &&
+                        !ggml_backend_buffer_is_host(c->buffer) && !ggml_backend_buft_is_host(buft);
+                }
+                ggml_backend_buffer_type_t qb = l.q[j]->buffer ? ggml_backend_buffer_get_type(l.q[j]->buffer) : nullptr;
+                slices += " " + std::string(qb ? ggml_backend_buft_name(qb) : "?") + ":" + std::to_string(l.q[j]->ne[0]) +
+                    (sel.cuda ? "@" + sel.pci[j] : "");
+            }
+            layout_ok = layout_ok && ne0 == q->ne[0];
+            LOG("meta6[%s] info: %s: sum %" PRId64 " of %" PRId64 " [%s ]\n", reader.c_str(), tag.c_str(), ne0, q->ne[0], slices.c_str());
+            layers.push_back(l);
+        }
+    }
+    // test-only break hooks: corrupt one child after layout discovery so a guard must catch it; the run must fail
+    // closed, never compare bytes on a broken child ("layout" -> C02, "row"/"row-h" -> S03)
+    if (const char * brk_env = getenv("META6_BREAK")) {
+        const std::string brk(brk_env);
+        if (brk != "layout" && brk != "row" && brk != "row-h") {
+            return fatal("S00", "META6_BREAK must be layout, row or row-h, got '" + brk + "'");
+        }
+        if (layers.empty()) {
+            return fatal("S00", "META6_BREAK needs a discovered attention layer");
+        }
+        if (brk == "layout") {
+            const_cast<ggml_tensor *>(layers[0].q[3])->ne[1] = 1;   // child shorter than the parent: the layout check must catch it
+        } else if (brk == "row") {
+            const_cast<ggml_tensor *>(layers[0].q[3])->nb[1] *= 2;  // padded stride: the q row-slice bounds must catch it
+        } else {
+            if (layers[0].h[3] == nullptr) {
+                return fatal("S00", "META6_BREAK=row-h needs the f16 shadow enabled");
+            }
+            const_cast<ggml_tensor *>(layers[0].h[3])->nb[1] *= 2;  // padded stride: the h row-slice bounds must catch it
+        }
+        LOG("meta6[%s] info: META6_BREAK=%s applied to layer 0 %s child 3\n", reader.c_str(), brk.c_str(), layers[0].is_k ? "K" : "V");
+    }
+    if (!check("C01", all_meta && !layers.empty(), "every K/V cache tensor (and shadow) is a Meta tensor with 6 children")) {
+        return fatal("C01", "not a six-rank Meta cache");
+    }
+    if (!check("C02", layout_ok, "every child: one q4-aligned 64-wide head, children sum to the parent width")) {
+        return fatal("C02", "invalid child layout, refusing to snapshot or compare bytes");
+    }
+    if (!check("C03", map_ok, std::string("every child on its own rank's non-host buffer type and device") +
+            (sel.cuda ? " (CUDA0..5, PCI ids as expected)" : " (FAKEGPU0..5)"))) {
+        return fatal("C03", "child placement does not match the selected devices, refusing to compare bytes");
+    }
+    check("C04", !layers.empty(), "kv cache has attention layers (" + std::to_string(layers.size()) + " K/V tensors)");
+    check("C05", has_shadow, "f16 shadow present (K16/V16 tensors exist on every attention layer)");
+
+    const uint32_t n_cells = kv->get_cells(0).size();
+
+    // whole-cache shadow consistency of every rank, -1 if there is no shadow, -2 if a row slice was out of bounds
+    auto stale_cells = [&](int * max_ulp) -> int64_t {
+        if (!has_shadow) {
+            return -1;
+        }
+        const meta6_snap s = meta6_snapshot(lctx.get(), layers);
+        int64_t n_bad = 0;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            for (int j = 0; j < META6_N_RANKS; ++j) {
+                for (uint32_t c = 0; c < n_cells; ++c) {
+                    meta6_row r;
+                    if (!meta6_row_of(s, layers, li, j, c, r)) {
+                        return -2;
+                    }
+                    n_bad += !meta6_shadow_ok(r, layers[li].q[j]->ne[0], max_ulp);
+                }
+            }
+        }
+        return n_bad;
+    };
+
+    const uint32_t n_a  = 16;
+    const uint32_t n_bl = 12;
+    const std::vector<llama_token> a  = get_tokens(n_a,  n_vocab, seed);
+    const std::vector<llama_token> b  = get_tokens(n_bl, n_vocab, seed + 1);
+    const std::vector<llama_token> c2 = get_tokens(n_bl, n_vocab, seed + 2);
+    const llama_token t_next = a[3];
+
+    std::vector<float> logits_ref;
+    {
+        llama_memory_clear(mem, true);
+        decode_range(lctx.get(), a.data(), n_a, 0, 0, false);
+        decode_range(lctx.get(), &t_next, 1, n_a, 0, true);
+        const float * l = llama_get_logits_ith(lctx.get(), 0);
+        logits_ref.assign(l, l + n_vocab);
+    }
+
+    // the saved sequence: rows of every rank keyed by position
+    llama_memory_clear(mem, true);
+    decode_range(lctx.get(), a.data(), n_a, 0, 0, false);
+    const llama_kv_cells & cells = kv->get_cells(0);
+    std::vector<uint32_t> src_idx(n_a, UINT32_MAX);
+    for (uint32_t c = 0; c < n_cells; ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, 0)) {
+            src_idx[cells.pos_get(c)] = c;
+        }
+    }
+    bool src_ok = true;
+    for (uint32_t p = 0; p < n_a; ++p) {
+        src_ok = src_ok && src_idx[p] != UINT32_MAX;
+    }
+    if (!check("C06", src_ok, "saved sequence occupies " + std::to_string(n_a) + " cells (first " + std::to_string(src_idx[0]) + ")")) {
+        return fatal("C06", "saved sequence not found in the cache");
+    }
+
+    // saved[l][j][p]
+    std::vector<std::vector<std::vector<meta6_row>>> saved(layers.size(), std::vector<std::vector<meta6_row>>(META6_N_RANKS));
+    {
+        const meta6_snap s = meta6_snapshot(lctx.get(), layers);
+        for (size_t li = 0; li < layers.size(); ++li) {
+            for (int j = 0; j < META6_N_RANKS; ++j) {
+                for (uint32_t p = 0; p < n_a; ++p) {
+                    meta6_row r;
+                    if (!meta6_row_of(s, layers, li, j, src_idx[p], r)) {
+                        return fatal("S03", kRowOob);
+                    }
+                    saved[li][j].push_back(std::move(r));
+                }
+            }
+        }
+    }
+    // nonzero K, V and shadow on every rank, counted per rank and per K/V
+    {
+        size_t nz_tot = 0, nz_ok = 0;
+        std::string per;
+        for (int j = 0; j < META6_N_RANKS; ++j) {
+            size_t nk = 0, nv = 0, nh = 0, rows = 0;
+            for (size_t li = 0; li < layers.size(); ++li) {
+                for (uint32_t p = 0; p < n_a; ++p) {
+                    const meta6_row & r = saved[li][j][p];
+                    const bool q_nz = meta6_nonzero(r.q);
+                    const bool h_nz = !has_shadow || meta6_nonzero(r.h);
+                    (layers[li].is_k ? nk : nv) += q_nz;
+                    nh += has_shadow && meta6_nonzero(r.h);
+                    nz_ok += q_nz && h_nz;
+                    nz_tot++;
+                    rows++;
+                }
+            }
+            per += " r" + std::to_string(j) + "(K " + std::to_string(nk) + " V " + std::to_string(nv) + " h " + std::to_string(nh) + "/" + std::to_string(rows) + ")";
+        }
+        check("C07", nz_ok == nz_tot, "every saved row of every rank: q4 K, q4 V and shadow nonzero (" + std::to_string(nz_ok) + "/" +
+            std::to_string(nz_tot) + "):" + per);
+    }
+    // distinct heads: every saved position, every pair of ranks, K and V
+    {
+        size_t n_pairs = 0, n_diff = 0;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            for (uint32_t p = 0; p < n_a; ++p) {
+                for (int j = 0; j < META6_N_RANKS; ++j) {
+                    for (int j2 = 0; j2 < j; ++j2) {
+                        n_diff += saved[li][j][p].q != saved[li][j2][p].q;
+                        n_pairs++;
+                    }
+                }
+            }
+        }
+        check("C08", n_diff == n_pairs, "q4 rows differ between every pair of ranks at every saved position (" + std::to_string(n_diff) + "/" +
+            std::to_string(n_pairs) + ")");
+    }
+    if (has_shadow) {
+        int ulp = 0;
+        const int64_t st = stale_cells(&ulp);
+        if (st < -1) {
+            return fatal("S03", kRowOob);
+        }
+        check("C09", st == 0, "every rank: shadow == dequant(q4) in every cell after plain decodes (" + std::to_string(st) +
+            " stale, max f16 bit distance " + std::to_string(ulp) + ")");
+    }
+
+    // save through the selected writer
+    std::vector<uint8_t> blob;
+    const std::string path = (std::filesystem::temp_directory_path() / ("meta6-" + std::to_string(getpid()) + ".seq")).string();
+    const llama_state_seq_flags flags = reader == "device" ? (llama_state_seq_flags) LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0;
+    if (reader == "file") {
+        const size_t n_saved = llama_state_seq_save_file(lctx.get(), path.c_str(), 0, a.data(), n_a);
+        check("C10", n_saved > 0, "file writer saved " + std::to_string(n_saved) + " bytes");
+    } else {
+        blob.resize(llama_state_seq_get_size_ext(lctx.get(), 0, flags));
+        const size_t n_saved = blob.empty() ? 0 : llama_state_seq_get_data_ext(lctx.get(), blob.data(), blob.size(), 0, flags);
+        check("C10", n_saved == blob.size() && n_saved > 0, reader + " writer saved " + std::to_string(n_saved) + " bytes");
+    }
+
+    // fragmented destination: seq 1 (kept, live) and seq 2 (removed) alternate cell by cell
+    // META6_SELFTEST=setup|placement skips seq 2; "setup" must stop at C11, "placement" bypasses C11 and must stop at C15
+    const bool no_fragment = !selftest.empty();
+    llama_memory_clear(mem, true);
+    for (uint32_t i = 0; i < n_bl; ++i) {
+        decode_range(lctx.get(), &b[i],  1, i, 1, false);
+        if (!no_fragment) {
+            decode_range(lctx.get(), &c2[i], 1, i, 2, false);
+        }
+    }
+    bool frag_ok = true;
+    for (uint32_t i = 0; i < n_bl; ++i) {
+        frag_ok = frag_ok && cells.seq_has(2*i, 1) && cells.seq_has(2*i + 1, 2);
+    }
+    if (!check("C11", frag_ok, "setup: seq 1 in even cells, seq 2 in odd cells 0.." + std::to_string(2*n_bl - 1)) && selftest != "placement") {
+        std::filesystem::remove(path);
+        return fatal("C11", "fragmented destination was not built, scenario not reached");
+    }
+    llama_memory_seq_rm(mem, 2, -1, -1);
+    if (has_shadow) {
+        const int64_t st = stale_cells(nullptr);
+        if (st < -1) {
+            return fatal("S03", kRowOob);
+        }
+        check("C12", st == 0, "every rank: shadow consistent before the restore (" + std::to_string(st) + " stale)");
+    }
+
+    std::vector<uint32_t> blocker;
+    for (uint32_t c = 0; c < n_cells; ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, 1)) {
+            blocker.push_back(c);
+        }
+    }
+    const meta6_snap pre = meta6_snapshot(lctx.get(), layers);
+
+    for (auto & r : g_meta6) {
+        r.n_set = r.n_get = 0;
+    }
+    size_t n_read = 0;
+    if (reader == "file") {
+        std::vector<llama_token> toks(n_a);
+        size_t n_tok = 0;
+        n_read = llama_state_seq_load_file(lctx.get(), path.c_str(), 0, toks.data(), toks.size(), &n_tok);
+        check("C13", n_read > 0 && n_tok == n_a && toks == a, "file reader restored (" + std::to_string(n_read) + " bytes, " + std::to_string(n_tok) + " tokens)");
+        std::filesystem::remove(path);
+    } else {
+        n_read = llama_state_seq_set_data_ext(lctx.get(), blob.data(), blob.size(), 0, flags);
+        check("C13", n_read == blob.size(), reader + " reader restored " + std::to_string(n_read) + " of " + std::to_string(blob.size()) + " bytes");
+    }
+    if (!sel.cuda) {
+        // fake ranks only: their buffers count the bytes set; CUDA evidence is the per-rank byte change checked below
+        std::string w;
+        bool all = true;
+        for (int j = 0; j < META6_N_RANKS; ++j) {
+            w += " " + std::to_string(g_meta6[j].n_set);
+            all = all && g_meta6[j].n_set > 0;
+        }
+        check("C14", all, "every fake rank buffer was written during the restore, bytes per rank:" + w);
+    }
+
+    // placement: position p of seq 0 is in dst_idx[p]
+    std::vector<uint32_t> dst_idx(n_a, UINT32_MAX);
+    for (uint32_t c = 0; c < n_cells; ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, 0)) {
+            const llama_pos p = cells.pos_get(c);
+            if (p >= 0 && (uint32_t) p < n_a) {
+                dst_idx[p] = c;
+            }
+        }
+    }
+    std::string placed;
+    bool all_found = true, moved = true, reused = true;
+    uint32_t n_runs = 0;
+    for (uint32_t p = 0; p < n_a; ++p) {
+        placed += " " + std::to_string(dst_idx[p]);
+        all_found = all_found && dst_idx[p] != UINT32_MAX;
+        if (!all_found) {
+            break;
+        }
+        moved  = moved && dst_idx[p] != src_idx[p];
+        n_runs += p == 0 || dst_idx[p] != dst_idx[p - 1] + 1;
+        // every rank's previous bytes at the destination differ from what is restored there
+        for (size_t li = 0; li < layers.size(); ++li) {
+            for (int j = 0; j < META6_N_RANKS; ++j) {
+                meta6_row r;
+                if (!meta6_row_of(pre, layers, li, j, dst_idx[p], r)) {
+                    return fatal("S03", kRowOob);
+                }
+                reused = reused && r.q != saved[li][j][p].q;
+            }
+        }
+    }
+    bool reused_any = false;
+    for (uint32_t p = 0; all_found && p < n_a; ++p) {
+        reused_any = reused_any || (dst_idx[p] < 2*n_bl && dst_idx[p] % 2 == 1);
+    }
+    const bool placement = all_found && moved && n_runs >= 2 && reused && reused_any;
+    if (!check("C15", placement, "placement: moved, fragmented (" + std::to_string(n_runs) + " runs), into stale cells of seq 2, "
+            "previous bytes differ on every rank; cells:" + placed)) {
+        return fatal("C15", "placement scenario not reached, byte checks not run");
+    }
+
+    // after the reader committed, before the next graph
+    {
+        const meta6_snap s = meta6_snapshot(lctx.get(), layers);
+        size_t n_q_ok = 0, n_q_tot = 0, n_h_pend = 0;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            for (int j = 0; j < META6_N_RANKS; ++j) {
+                for (uint32_t p = 0; p < n_a; ++p) {
+                    meta6_row r;
+                    if (!meta6_row_of(s, layers, li, j, dst_idx[p], r)) {
+                        return fatal("S03", kRowOob);
+                    }
+                    n_q_ok += r.q == saved[li][j][p].q;
+                    n_q_tot++;
+                    n_h_pend += has_shadow && !meta6_shadow_ok(r, layers[li].q[j]->ne[0], nullptr);
+                }
+            }
+        }
+        check("C16", n_q_ok == n_q_tot, "after commit: q4 bytes of every rank at the moved cells == saved (" + std::to_string(n_q_ok) + "/" + std::to_string(n_q_tot) + " rows)");
+        if (has_shadow) {
+            check("C17", n_h_pend == n_q_tot, "after commit: shadow rebuild deferred, every moved row still stale (" + std::to_string(n_h_pend) + "/" + std::to_string(n_q_tot) + ")");
+        }
+    }
+
+    decode_range(lctx.get(), &t_next, 1, n_a, 0, true);
+    const float * lg = llama_get_logits_ith(lctx.get(), 0);
+    const double err = nmse(logits_ref, std::vector<float>(lg, lg + n_vocab));
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.2e", err);
+        check("C18", err < 1e-4, std::string("logits after restore vs reference, nmse ") + buf + (sel.cuda ? "" : " (CPU flash attention does not read the shadow)"));
+    }
+
+    // after the next decode: per rank, per layer, K and V, at every moved cell
+    const meta6_snap post = meta6_snapshot(lctx.get(), layers);
+    size_t n_post_q = 0, n_post_h = 0, n_post_deq = 0, n_rows = 0;
+    int ulp = 0;
+    std::vector<size_t> bad_rank(META6_N_RANKS, 0);
+    for (size_t li = 0; li < layers.size(); ++li) {
+        for (int j = 0; j < META6_N_RANKS; ++j) {
+            for (uint32_t p = 0; p < n_a; ++p) {
+                meta6_row r;
+                if (!meta6_row_of(post, layers, li, j, dst_idx[p], r)) {
+                    return fatal("S03", kRowOob);
+                }
+                const bool q_ok   = r.q == saved[li][j][p].q;
+                const bool h_ok   = has_shadow && r.h == saved[li][j][p].h;
+                const bool deq_ok = has_shadow && meta6_shadow_ok(r, layers[li].q[j]->ne[0], &ulp);
+                n_post_q   += q_ok;
+                n_post_h   += h_ok;
+                n_post_deq += deq_ok;
+                bad_rank[j] += !q_ok || !h_ok || !deq_ok;
+                n_rows++;
+            }
+        }
+    }
+    std::string per_rank;
+    for (int j = 0; j < META6_N_RANKS; ++j) {
+        per_rank += " " + std::to_string(bad_rank[j]);
+    }
+    check("C19", n_post_q == n_rows, "after decode: q4 bytes at moved cells == saved (" + std::to_string(n_post_q) + "/" + std::to_string(n_rows) + ")");
+    if (has_shadow) {
+        check("C20", n_post_h == n_rows, "after decode: shadow bytes at moved cells == shadow saved at the source (" + std::to_string(n_post_h) + "/" + std::to_string(n_rows) + ")");
+        check("C21", n_post_deq == n_rows, "after decode: shadow == dequant(q4) at moved cells (" + std::to_string(n_post_deq) + "/" + std::to_string(n_rows) +
+            "), bad rows per rank:" + per_rank + ", max f16 bit distance " + std::to_string(ulp));
+    }
+
+    size_t n_blk_ok = 0, n_blk = 0;
+    for (size_t li = 0; li < layers.size(); ++li) {
+        for (int j = 0; j < META6_N_RANKS; ++j) {
+            for (const uint32_t c : blocker) {
+                meta6_row a0, a1;
+                if (!meta6_row_of(pre, layers, li, j, c, a0) || !meta6_row_of(post, layers, li, j, c, a1)) {
+                    return fatal("S03", kRowOob);
+                }
+                n_blk_ok += a0.q == a1.q && a0.h == a1.h;
+                n_blk++;
+            }
+        }
+    }
+    check("C22", !blocker.empty() && n_blk_ok == n_blk, "live blocker seq 1 untouched, q4 and shadow, every rank (" + std::to_string(n_blk_ok) + "/" + std::to_string(n_blk) + " rows in " + std::to_string(blocker.size()) + " cells)");
+    if (has_shadow) {
+        int ulp2 = 0;
+        const int64_t stale = stale_cells(&ulp2);
+        if (stale < -1) {
+            return fatal("S03", kRowOob);
+        }
+        check("C23", stale == 0, "after decode: every rank, every cell: shadow == dequant(q4) (" + std::to_string(stale) + " stale, max f16 bit distance " + std::to_string(ulp2) + ")");
+    }
+
+    if (!selftest.empty()) {
+        return fatal("S99", "selftest '" + selftest + "' reached the end: its guard did not fire");
+    }
+    LOG("meta6[%s] RESULT: devices %s, seed %zu, %d checks, %d failed: %s\n", reader.c_str(), dev_mode.c_str(), seed, n_check, n_fail,
+        n_fail == 0 ? "all checks passed" : "FAILED");
+    return n_fail == 0 ? 0 : 1;
+}
+#endif // GGML_META_TEST_HOOKS
+
+
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2053,6 +3210,11 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool kv_f16_shadow = false;
+    std::string meta6_reader;
+    std::string meta6_devs = "fake";
+    bool        meta6_devs_given = false;
+    std::string meta6_pci;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2132,6 +3294,15 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--kv-f16-shadow") == 0) {
+            kv_f16_shadow = true;
+        } else if (strcmp(argv[i], "--kv-f16-shadow-meta6") == 0 && i + 1 < argc) {
+            meta6_reader = argv[++i];
+        } else if (strcmp(argv[i], "--meta6-devices") == 0 && i + 1 < argc) {
+            meta6_devs = argv[++i];
+            meta6_devs_given = true;
+        } else if (strcmp(argv[i], "--meta6-expect-pci") == 0 && i + 1 < argc) {
+            meta6_pci = argv[++i];
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2140,6 +3311,17 @@ int main(int argc, char ** argv) {
     }
     if (stdev <= 0.0f) {
         LOG_ERR("%s: stdev must be > 0\n", __func__);
+        return 1;
+    }
+    // --meta6-* without the meta6 test is a usage error (rc 1, nothing runs); meta6_devs_given catches
+    // "--meta6-devices fake", which is indistinguishable from the default by value alone
+    if (meta6_reader.empty() && (meta6_devs_given || !meta6_pci.empty())) {
+        LOG_ERR("%s: --meta6-devices / --meta6-expect-pci need --kv-f16-shadow-meta6\n", __func__);
+        return 1;
+    }
+    // the dispatch chain below would silently run the earlier mode and drop meta6: reject mixed modes
+    if (!meta6_reader.empty() && (!out.empty() || kv_shift || kv_f16_shadow || target_backend != nullptr)) {
+        LOG_ERR("%s: --kv-f16-shadow-meta6 cannot be combined with -o, --kv-shift, --kv-f16-shadow or -b\n", __func__);
         return 1;
     }
     LOG_INF("%s: using seed %zu, stdev %f\n", __func__, seed, stdev);
@@ -2152,6 +3334,17 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (kv_f16_shadow) {
+            return test_kv_f16_shadow(seed, stdev, target_backend);
+        }
+        if (!meta6_reader.empty()) {
+#ifdef GGML_META_TEST_HOOKS
+            return test_kv_f16_shadow_meta6(seed, stdev, meta6_reader, meta6_devs, meta6_pci);
+#else
+            LOG_ERR("%s: --kv-f16-shadow-meta6 needs a build with -DGGML_META_TEST_HOOKS\n", __func__);
+            return 1;
+#endif
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <ctime>
 #include <future>
 #include <fstream>
@@ -10644,6 +10645,134 @@ struct test_leaky_relu : public test_case {
 };
 
 // GGML_OP_FLASH_ATTN_EXT
+// GGML_OP_KV_DEQ_ROWS: bit-exact, the sign of zero included
+struct test_kv_deq_rows : public test_case {
+    const int64_t ne0;
+    const int64_t n_rows;
+    const int     r; // rows to convert
+    const ggml_type type_idx;
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne0, n_rows, r, type_idx);
+    }
+
+    test_kv_deq_rows(int64_t ne0 = 256, int64_t n_rows = 64, int r = 3, ggml_type type_idx = GGML_TYPE_I64)
+        : ne0(ne0), n_rows(n_rows), r(r), type_idx(type_idx) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, ne0, n_rows);
+        ggml_set_name(q, "q");
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, n_rows);
+        ggml_set_name(h, "h");
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, type_idx, r);
+        ggml_set_name(idx, "idx");
+
+        ggml_tensor * out = ggml_kv_deq_rows(ctx, h, q, idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, n_rows);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    // number of elements that differ in their bits (-0 != +0)
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return (double) bad;
+    }
+
+    double max_err() override { return 0.0; }
+    double max_err(ggml_backend_t) override { return 0.0; }
+};
+
+// FLASH_ATTN_EXT with f16 copies of a q4_0 K/V cache (ggml_flash_attn_ext_set_kv_f16), laid out like the llama KV cache.
+// The copies are made in the graph with GGML_OP_KV_DEQ_ROWS over all cache rows. A backend that reads the copies
+// must give the result it gives without them; the CPU reference ignores them.
+struct test_flash_attn_ext_kv_f16 : public test_case {
+    const int64_t hs;
+    const int64_t nh;    // KV heads
+    const int64_t nr2;   // GQA ratio
+    const int64_t kv;    // cache rows = n_kv
+    const int64_t nb;    // queries
+    const bool    shadow;
+
+    std::string vars() override {
+        return VARS_TO_STR6(hs, nh, nr2, kv, nb, shadow);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_flash_attn_ext_kv_f16(int64_t hs = 256, int64_t nh = 1, int64_t nr2 = 4, int64_t kv = 512, int64_t nb = 3, bool shadow = true)
+        : hs(hs), nh(nh), nr2(nr2), kv(kv), nb(nb), shadow(shadow) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nh*nr2, nb, 1);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, hs*nh, kv);
+        ggml_set_name(kc, "kc");
+        ggml_tensor * vc = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, hs*nh, kv);
+        ggml_set_name(vc, "vc");
+
+        auto view = [&](ggml_tensor * c) {
+            ggml_tensor * t = ggml_view_4d(ctx, c, hs, nh, kv, 1,
+                    ggml_row_size(c->type, hs), ggml_row_size(c->type, hs*nh), ggml_row_size(c->type, hs*nh*kv), 0);
+            return ggml_permute(ctx, t, 0, 2, 1, 3);
+        };
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), view(kc), view(vc), m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        if (shadow) {
+            ggml_tensor * kh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hs*nh, kv);
+            ggml_set_name(kh, "kh");
+            ggml_tensor * vh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hs*nh, kv);
+            ggml_set_name(vh, "vh");
+            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, kv);
+            ggml_set_name(idx, "idx");
+
+            ggml_flash_attn_ext_set_kv_f16(out, view(ggml_kv_deq_rows(ctx, kh, kc, idx)), view(ggml_kv_deq_rows(ctx, vh, vc, idx)));
+        }
+
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idx") == 0) {
+                std::vector<int64_t> data(kv);
+                std::iota(data.begin(), data.end(), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int64_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "kh") == 0 || strcmp(t->name, "vh") == 0) {
+                // stale values everywhere: every row must be overwritten by the copy
+                init_tensor_uniform(t, 100.0f, 200.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_flash_attn_ext : public test_case {
     const int64_t hsk; // K head size
     const int64_t hsv; // V head size
@@ -12825,6 +12954,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (bool v : {false, true}) {
         test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_I32, 256, 5, 4, 1, v));
+    }
+
+    for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+        for (int r : { 1, 3, 5, 64 }) {
+            test_cases.emplace_back(new test_kv_deq_rows(256, 64, r, type_idx));
+        }
+    }
+    test_cases.emplace_back(new test_kv_deq_rows(512, 300, 37));
+
+    // f16 copies of a q4_0 cache in FLASH_ATTN_EXT, with and without the copies; nb 1..4 covers VEC and TILE
+    for (int64_t nh : { 1, 2 }) {
+        for (int64_t kv : { 512, 1024 }) {
+            for (int64_t nb : { 1, 2, 3, 4 }) {
+                for (bool shadow : { false, true }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_kv_f16(256, nh, 4, kv, nb, shadow));
+                }
+            }
+        }
     }
 
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));

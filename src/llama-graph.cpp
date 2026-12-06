@@ -3243,7 +3243,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * k_f16,
+         ggml_tensor * v_f16) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3293,6 +3295,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
+
+        // kv f16 shadow: only for the plain cache view (no kv_rows, no bias, V not transposed)
+        if (k_f16 && v_f16 && !kv_rows && !bias && !v_trans) {
+            ggml_flash_attn_ext_set_kv_f16(cur, ggml_permute(ctx0, k_f16, 0, 2, 1, 3), ggml_permute(ctx0, v_f16, 0, 2, 1, 3));
+        }
+
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3580,6 +3588,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
     ggml_tensor * v;
+    ggml_tensor * k_set = nullptr;
+    ggml_tensor * v_set = nullptr;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3591,8 +3601,10 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            k_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            v_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+            ggml_build_forward_expand(gf, k_set);
+            ggml_build_forward_expand(gf, v_set);
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -3602,8 +3614,12 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
+    // kv f16 shadow: nullptr unless cpy_k/cpy_v returned the f16 copy nodes
+    ggml_tensor * k_f16 = k_set ? mctx_cur->get_k_f16(ctx0, il, k_set) : nullptr;
+    ggml_tensor * v_f16 = v_set ? mctx_cur->get_v_f16(ctx0, il, v_set) : nullptr;
+
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_f16, v_f16);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

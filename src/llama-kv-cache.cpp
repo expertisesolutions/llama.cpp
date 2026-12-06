@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-f16-shadow.h"
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
@@ -119,7 +120,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + (f16_shadow ? 2u : 0u))*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -139,9 +140,41 @@ llama_kv_cache::llama_kv_cache(
 
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
 
+    {
+        static const bool env_f16_shadow = llama_kv_f16_shadow_env_on(getenv("LLAMA_KV_F16_SHADOW"));
+
+        // RPC: the remote server answers supports_op with true for every op, also one it does not implement
+        // a plain RPC device has the "RPC" registry, a tensor-split Meta device carries the names of its devices ("RPC<n>")
+        bool has_rpc = false;
+        if (env_f16_shadow && offload) {
+            for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
+                if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                    continue;
+                }
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                if ((reg && strcmp(ggml_backend_reg_name(reg), "RPC") == 0) || strstr(ggml_backend_dev_name(dev), "RPC") != nullptr) {
+                    has_rpc = true;
+                    break;
+                }
+            }
+        }
+
+        const char * reason = llama_kv_f16_shadow_check({ env_f16_shadow, model.arch == LLM_ARCH_QWEN4EXP, v_trans, type_k, type_v, n_stream, is_indexer,
+                name_tag != nullptr && name_tag[0] != '\0', other != nullptr, has_rpc });
+        f16_shadow = reason == nullptr;
+        if (env_f16_shadow) {
+            LLAMA_LOG_INFO("%s: kv f16 shadow: %s%s\n", __func__, f16_shadow ? "f16 copy of K/V enabled" : "not used: ", reason ? reason : "");
+        }
+    }
+
     v_heads.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_heads[s] = 0;
+    }
+
+    if (f16_shadow) {
+        f16_dirty.assign(kv_size, 0);
     }
 
     v_cells.resize(n_stream);
@@ -252,6 +285,14 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+
+        // in the same buffer as k/v: a clear of the buffer clears both, and a zero q4_0 block dequantizes to +0
+        if (f16_shadow && has_v && !hparams.is_swa(il)) {
+            layers.back().k16 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd_k_gqa, kv_size, n_stream);
+            layers.back().v16 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd_v_gqa, kv_size, n_stream);
+            ggml_format_name(layers.back().k16, "cache_k16_l%d", il);
+            ggml_format_name(layers.back().v16, "cache_v16_l%d", il);
+        }
     }
 
     if (reuse) {
@@ -1247,6 +1288,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // the K-shift rewrites K in place and would leave the f16 copy stale
+    if (f16_shadow) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1531,7 +1576,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    ggml_tensor * k_set = ggml_set_rows(ctx, k, k_cur, k_idxs);
+
+    // kv f16 shadow: every caller expands the returned node, so the copy follows every write
+    ggml_tensor * k_f16_set = cpy_k_f16(ctx, k_set, k_idxs, il);
+
+    return k_f16_set ? k_f16_set : k_set;
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1566,7 +1616,12 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        ggml_tensor * v_set = ggml_set_rows(ctx, v, v_cur, v_idxs);
+
+        // kv f16 shadow: see cpy_k
+        ggml_tensor * v_f16_set = cpy_v_f16(ctx, v_set, v_idxs, il);
+
+        return v_f16_set ? v_f16_set : v_set;
     }
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {
@@ -1588,6 +1643,147 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     v_cur = ggml_reshape_2d(ctx, v_cur, 1, ggml_nelements(v_cur));
 
     return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_k_f16(ggml_context * ctx, ggml_tensor * k_set, ggml_tensor * k_idxs, int32_t il) const {
+    ggml_tensor * k16 = layers[map_layer_ids.at(il)].k16;
+    if (!k16) {
+        return nullptr;
+    }
+
+    // k_set is the result of the store, so the dequantization reads the stored q4_0 rows
+    return ggml_kv_deq_rows(ctx, k16, k_set, k_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_v_f16(ggml_context * ctx, ggml_tensor * v_set, ggml_tensor * v_idxs, int32_t il) const {
+    ggml_tensor * v16 = layers[map_layer_ids.at(il)].v16;
+    if (!v16) {
+        return nullptr;
+    }
+
+    return ggml_kv_deq_rows(ctx, v16, v_set, v_idxs);
+}
+
+ggml_tensor * llama_kv_cache::get_k_f16(ggml_context * ctx, int32_t il, ggml_tensor * k_f16_set, uint32_t n_kv, const slot_info & sinfo) const {
+    const ggml_tensor * k16 = layers[map_layer_ids.at(il)].k16;
+    if (!k16 || !k_f16_set || k_f16_set->op != GGML_OP_KV_DEQ_ROWS) {
+        return nullptr;
+    }
+
+    const uint64_t kv_size      = get_size();
+    const uint64_t n_embd_k_gqa = k16->ne[0];
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    // same layout as get_k, a view of the copy node so that the attention depends on it
+    return ggml_view_4d(ctx, k_f16_set,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
+            ggml_row_size(k16->type, hparams.n_embd_head_k(il)),
+            ggml_row_size(k16->type, n_embd_k_gqa),
+            ggml_row_size(k16->type, n_embd_k_gqa*kv_size),
+            ggml_row_size(k16->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_v_f16(ggml_context * ctx, int32_t il, ggml_tensor * v_f16_set, uint32_t n_kv, const slot_info & sinfo) const {
+    const ggml_tensor * v16 = layers[map_layer_ids.at(il)].v16;
+    if (!v16 || !v_f16_set || v_f16_set->op != GGML_OP_KV_DEQ_ROWS) {
+        return nullptr;
+    }
+
+    const uint64_t kv_size      = get_size();
+    const uint64_t n_embd_v_gqa = v16->ne[0];
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    // same layout as get_v with !v_trans (the copy exists only then)
+    return ggml_view_4d(ctx, v_f16_set,
+            hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
+            ggml_row_size(v16->type, hparams.n_embd_head_v(il)),
+            ggml_row_size(v16->type, n_embd_v_gqa),
+            ggml_row_size(v16->type, n_embd_v_gqa*kv_size),
+            ggml_row_size(v16->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+}
+
+void llama_kv_cache::f16_shadow_rebuild(const std::vector<std::pair<uint32_t, uint32_t>> & runs) const {
+    if (!f16_shadow) {
+        return;
+    }
+
+    std::vector<uint8_t>     q;
+    std::vector<ggml_fp16_t> h;
+
+    // single stream (see llama_kv_f16_shadow_check): row r of the copy is row r of the cache
+    for (const auto & layer : layers) {
+        for (bool is_k : { true, false }) {
+            ggml_tensor * src = is_k ? layer.k   : layer.v;
+            ggml_tensor * dst = is_k ? layer.k16 : layer.v16;
+            if (!dst) {
+                continue;
+            }
+
+            for (const auto & [from, to] : runs) {
+                const size_t n = to - from;
+
+                q.resize(n*src->nb[1]);
+                h.resize(n*dst->ne[0]);
+
+                ggml_backend_tensor_get(src, q.data(), from*src->nb[1], n*src->nb[1]);
+                for (size_t i = 0; i < n; ++i) {
+                    ggml_kv_deq_row_q4_0(q.data() + i*src->nb[1], h.data() + i*dst->ne[0], dst->ne[0]);
+                }
+                ggml_backend_tensor_set(dst, h.data(), from*dst->nb[1], n*dst->nb[1]);
+            }
+        }
+    }
+}
+
+void llama_kv_cache::f16_shadow_mark(const std::vector<uint32_t> & idxs) {
+    for (const uint32_t i : idxs) {
+        GGML_ASSERT(i < f16_dirty.size());
+        f16_dirty[i]  = 1;
+        f16_dirty_any = true;
+    }
+}
+
+bool llama_kv_cache::f16_shadow_sync() {
+    if (!f16_dirty_any) {
+        return true;
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> runs;
+    for (uint32_t i = 0; i < f16_dirty.size(); ++i) {
+        if (!f16_dirty[i]) {
+            continue;
+        }
+        if (!runs.empty() && runs.back().second == i) {
+            runs.back().second++;
+        } else {
+            runs.push_back({ i, i + 1 });
+        }
+    }
+
+    try {
+        f16_shadow_rebuild(runs);
+    } catch (const std::exception & err) {
+        // the marks stay, so a later sync retries
+        LLAMA_LOG_ERROR("%s: failed to rebuild the kv f16 copy: %s\n", __func__, err.what());
+        return false;
+    }
+
+    std::fill(f16_dirty.begin(), f16_dirty.end(), 0);
+    f16_dirty_any = false;
+
+    return true;
+}
+
+ggml_tensor * llama_kv_cache::get_kv_storage(int32_t il, bool is_k, bool f16) const {
+    const auto & layer = layers[map_layer_ids.at(il)];
+
+    if (f16) {
+        return is_k ? layer.k16 : layer.v16;
+    }
+
+    return is_k ? layer.k : layer.v;
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -3146,6 +3342,12 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    // kv f16 shadow: the restored rows bypass cpy_k/cpy_v, and the reader may only write them when it commits
+    // (after this returns), so the copy is recomputed later, in f16_shadow_sync()
+    if (f16_shadow) {
+        f16_shadow_mark(sinfo.idxs[0]);
+    }
+
     return true;
 }
 
@@ -3253,6 +3455,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             }
         }
     }
+
+    // kv f16 shadow: the zeroed rows bypassed cpy_k/cpy_v (a zero q4_0 row gives a +0 f16 row)
+    if (f16_shadow) {
+        f16_shadow_mark(sinfo.idxs[0]);
+    }
 }
 
 //
@@ -3312,6 +3519,11 @@ bool llama_kv_cache_context::next() {
 
 bool llama_kv_cache_context::apply() {
     assert(!llama_memory_status_is_fail(status));
+
+    // kv f16 shadow: rows written by a state read or state clear since the last graph, before any graph reads the copy
+    if (!kv->f16_shadow_sync()) {
+        return false;
+    }
 
     // no ubatches -> this is a KV cache update
     if (ubatches.empty()) {
@@ -3375,6 +3587,22 @@ ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_k_f16(ggml_context * ctx, ggml_tensor * k_set, ggml_tensor * k_idxs, int32_t il) const {
+    return kv->cpy_k_f16(ctx, k_set, k_idxs, il);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_v_f16(ggml_context * ctx, ggml_tensor * v_set, ggml_tensor * v_idxs, int32_t il) const {
+    return kv->cpy_v_f16(ctx, v_set, v_idxs, il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_f16(ggml_context * ctx, int32_t il, ggml_tensor * k_f16_set) const {
+    return kv->get_k_f16(ctx, il, k_f16_set, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_f16(ggml_context * ctx, int32_t il, ggml_tensor * v_f16_set) const {
+    return kv->get_v_f16(ctx, il, v_f16_set, n_kv, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
