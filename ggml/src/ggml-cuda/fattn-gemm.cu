@@ -1716,6 +1716,10 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
     if (!mask || sinks) {
         return false;
     }
+    // upstream's kv_rows (src[5]) and indexed bias are not read by this path
+    if (dst->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }

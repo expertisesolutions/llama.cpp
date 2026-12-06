@@ -371,6 +371,7 @@ static void ggml_backend_blas_device_get_props(ggml_backend_dev_t dev, struct gg
         /* .events                = */ false,
         /* .mmap_support          = */ true,
         /* .copy_stream           = */ false,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -397,6 +398,10 @@ static ggml_backend_buffer_t ggml_backend_blas_device_buffer_from_host_ptr(ggml_
 static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
+
+    if (ggml_get_src_scale(op, 0)) {
+        return false;
+    }
 
     switch (op->op) {
         case GGML_OP_NONE:
