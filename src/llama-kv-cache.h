@@ -169,6 +169,15 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // kv f16 shadow (for tests): the cache tensor of K (is_k) or V of layer il, its f16 copy if f16, nullptr without one
+    ggml_tensor * get_kv_storage(int32_t il, bool is_k, bool f16) const;
+
+    // kv f16 shadow: recompute the f16 copy of the cells marked by a state read or state clear
+    // the q4_0 rows of a state read land when the reader commits (llama_io_read_host / llama_io_read_device do it
+    // in their destructor), so this runs after the restore call returned and before the next graph: in apply()
+    // false: the copy may be stale, do not run the graph
+    bool f16_shadow_sync();
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -213,6 +222,15 @@ public:
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+
+    // kv f16 shadow: mirror the rows just stored by cpy_k/cpy_v (k_set/v_set) into the f16 copies
+    // nullptr if the layer has no copy (always when the env is off)
+    ggml_tensor * cpy_k_f16(ggml_context * ctx, ggml_tensor * k_set, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * cpy_v_f16(ggml_context * ctx, ggml_tensor * v_set, ggml_tensor * v_idxs, int32_t il) const;
+
+    // views of the f16 copies with the layout of get_k/get_v, on top of the cpy_k_f16/cpy_v_f16 result
+    ggml_tensor * get_k_f16(ggml_context * ctx, int32_t il, ggml_tensor * k_f16_set, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_v_f16(ggml_context * ctx, int32_t il, ggml_tensor * v_f16_set, uint32_t n_kv, const slot_info & sinfo) const;
 
     //
     // preparation API
@@ -298,6 +316,10 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // kv f16 shadow: f16 copies of k and v
+        ggml_tensor * k16 = nullptr;
+        ggml_tensor * v16 = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -329,6 +351,18 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // env: LLAMA_KV_F16_SHADOW, see llama-kv-f16-shadow.h
+    bool f16_shadow = false;
+
+    // recompute the f16 copies of the given cells from the q4_0 cache
+    void f16_shadow_rebuild(const std::vector<std::pair<uint32_t, uint32_t>> & runs) const;
+
+    // cells whose q4_0 rows were (or will be, at reader commit) written outside cpy_k/cpy_v, see f16_shadow_sync()
+    std::vector<uint8_t> f16_dirty;
+    bool f16_dirty_any = false;
+
+    void f16_shadow_mark(const std::vector<uint32_t> & idxs);
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -454,6 +488,12 @@ public:
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+
+    // see llama_kv_cache::cpy_k_f16 / get_k_f16
+    ggml_tensor * cpy_k_f16(ggml_context * ctx, ggml_tensor * k_set, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * cpy_v_f16(ggml_context * ctx, ggml_tensor * v_set, ggml_tensor * v_idxs, int32_t il) const;
+    ggml_tensor * get_k_f16(ggml_context * ctx, int32_t il, ggml_tensor * k_f16_set) const;
+    ggml_tensor * get_v_f16(ggml_context * ctx, int32_t il, ggml_tensor * v_f16_set) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but

@@ -1161,9 +1161,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // gather path (build_qsa_sel): per query, its selected cells of K and V, then attention over just them, one FA stream
         // per query. A quantized cache is gathered as stored (the same blocks reach the same attention kernels); converting
         // q4_0 to f16 here would round d*(q-8) to 11 bits
-        GGML_ASSERT(k->ne[3] == 1 && k_set->ne[0] == k->ne[0]*k->ne[1] && v_set->ne[0] == v->ne[0]*v->ne[1]);
-        ggml_tensor * k2 = ggml_view_2d(ctx0, k_set, k_set->ne[0], k->ne[2], k_set->nb[1], 0);
-        ggml_tensor * v2 = ggml_view_2d(ctx0, v_set, v_set->ne[0], v->ne[2], v_set->nb[1], 0);
+        // kv f16 shadow: cpy_k/cpy_v then return the f16 copy node, whose src[0] is the store into the cache: gather from that
+        ggml_tensor * k_st = k_set->op == GGML_OP_KV_DEQ_ROWS ? k_set->src[0] : k_set;
+        ggml_tensor * v_st = v_set->op == GGML_OP_KV_DEQ_ROWS ? v_set->src[0] : v_set;
+        GGML_ASSERT(k->ne[3] == 1 && k_st->ne[0] == k->ne[0]*k->ne[1] && v_st->ne[0] == v->ne[0]*v->ne[1]);
+        ggml_tensor * k2 = ggml_view_2d(ctx0, k_st, k_st->ne[0], k->ne[2], k_st->nb[1], 0);
+        ggml_tensor * v2 = ggml_view_2d(ctx0, v_st, v_st->ne[0], v->ne[2], v_st->nb[1], 0);
         std::vector<ggml_tensor *> outs;
         for (const auto & ch : qsa_g) {
             const int64_t n_g = ch.gidx->ne[0];
@@ -1199,13 +1202,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cur = outs.front();
         qsa_g.clear();
     } else {
+        // kv f16 shadow: nullptr unless cpy_k/cpy_v returned the f16 copy nodes
+        ggml_tensor * k_f16 = mctx_cur->get_k_f16(ctx0, il, k_set);
+        ggml_tensor * v_f16 = mctx_cur->get_v_f16(ctx0, il, v_set);
+
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+                nullptr, nullptr, k_f16, v_f16);
     }
     cb(cur, "kqv_out", il);
 
