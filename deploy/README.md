@@ -62,15 +62,33 @@ The label `local.source-commit` is the build identity of the image. The build co
 
 ## Hardware status
 
-All rows run images of the same commit `eb5d302ac` (Kmic base plus the kept patches; see "Single source tree" above).
+Qwen4-35B-A3B Q4_0 serves the decode ports and the prefill. The decode and prefill images are built from commit `47f7686cd` (tag
+`expertise-main-qwen4-shadow-20261205`: upstream `74e7f4465` "model: qwen4" merged into `expertise-main`, plus the f16 K/V shadow). The
+permission judge still runs the older image.
 
 | Host | Image in use | Status |
 |---|---|---|
-| P100 Qwen (8081/8082/8083) | `localhost/llama-p100-qwen4-mtp:expertise-main-eb5d302ac` | container `llama-p100-qwen` (all three ports) |
-| 3090 prefill (9101) | `localhost/llama-cuda-3090:expertise-main-eb5d302ac` | container `llama-3090-prefill` |
+| P100 Qwen (8081 to 8087) | `localhost/llama-p100-qwen4-mtp:expertise-main-47f7686cd` | container `llama-p100-qwen4-47f7686cd` (all seven ports, two P100 each) |
+| 3090 prefill (9101) | `localhost/llama-cuda-3090:expertise-main-47f7686cd` | container `llama-3090-prefill` |
 | P100 judge (8183/8185/8187) | `localhost/llama-p100-qwen4-mtp:expertise-main-eb5d302ac` | container `llama-p100-judge` |
 
-The older containers `llama-p100-kmic-eb5d302ac` and `llama-p100-single-kmic-eb5d302ac` are not running anymore.
+The XTX prefill is stopped and disabled. The older containers `llama-p100-kmic-eb5d302ac` and `llama-p100-single-kmic-eb5d302ac` are not running anymore.
+
+Decode port recipe (two P100): `-ngl 99 -sm tensor -ts 1,1 -c 262144 --parallel 1 --kv-unified -ctk q4_0 -ctv q4_0 -fa on --spec-type draft-mtp
+--spec-draft-n-max 2 --jinja --mmproj <mmproj> --no-mmproj-offload`, with `GGML_CUDA_ALLREDUCE=nccl GGML_CUDA_GRAPHS_PRE_VOLTA=3
+LLAMA_KV_F16_SHADOW=1`. The image default is `GGML_CUDA_ALLREDUCE=none`; the Qwen4 numbers were all measured with `nccl`, so set it.
+Peak memory at 262144 with the shadow is 15689 MiB per GPU of 16269.
+
+Prefill (3090) recipe: `-ngl 99 -c 204800 --parallel 1 --kv-unified -ctk q4_0 -ctv q4_0 -fa on -b 2048 -ub 1024 --jinja --spec-type draft-mtp
+--spec-draft-n-max 2 --mmproj <mmproj> --no-mmproj-offload`, no `LLAMA_KV_F16_SHADOW`. MTP is required: a slot file saved without MTP cannot be
+restored by a decode server that runs MTP (`state_read_data: mismatched layer count`). The slot restore does not check `-ub`, so the batch
+sizes of the two sides are independent. Measured on the 3090 with MTP and the CPU projector (limit: keep 300 MiB free): `-ub 2048` validates
+135168 tokens, `-ub 1024` 204800 and `-ub 512` 262144, at 3274, 2965 and 2566 tok/s for a cold 62.5K prefill.
+
+The f16 K/V shadow (`LLAMA_KV_F16_SHADOW=1`, default off, `qwen4exp` only, K and V `q4_0`, FA on, `--kv-unified`) keeps an f16 copy of the K/V of the
+trunk attention layers. It speeds up decode with MTP by about 8% at 62.5K and does nothing without MTP. It costs about twice the KV memory (19.5 MiB per
+1K tokens against 9.5 per GPU) and the FA op still reserves its f16 scratch so that the output stays equal to the run without it. It was verified with
+the output identical with and without the shadow, with and without an image in the context, and through a slot restore.
 
 The 3090 also runs with two runtime workarounds for Kmic bugs not fixed in this commit; the P100 containers run without them:
 
