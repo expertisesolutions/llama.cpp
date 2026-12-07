@@ -75,6 +75,15 @@ On 2026-10-31 we rebased `expertise-main` on Kmic. The new base is the Kmic-68 b
 - The 22 shinbunbun carries and the qwen4exp commits were dropped. Kmic replaces them.
 - What we keep on top of Kmic: fail-closed handling of slot checkpoint storage errors, slot storage operations tracking and the `GET /storage-operations` endpoint, prefix pins, weight prefetch (patch 91), and the packaging recipes in `deploy/`.
 
+## Qwen4 (2026-12-05)
+
+On 2026-12-05 we merged upstream `74e7f4465` ("model: qwen4", ggml-org/llama.cpp#33626) into `expertise-main` with a `--no-ff` merge (merge commit `47f7686cd`, tag
+`expertise-main-qwen4-shadow-20261205`). 39 conflicts were resolved by hand. On sm_60 the `test-backend-ops` run is clean for every op the fork uses; two gaps
+remain in upstream-added test cases only: GDN `padded_v=1` (Xid 13) and nvfp4 `MUL_MAT` in batched GEMM (`convert_func` assert).
+
+On top of the merge, one fork commit adds the f16 K/V shadow for `qwen4exp` (`LLAMA_KV_F16_SHADOW`, default off, new op `GGML_OP_KV_DEQ_ROWS`, RPC protocol
+11.0.1). All production P100 decode images and the 3090 prefill image are built from `47f7686cd`, as the rule in `deploy/README.md` requires.
+
 ## Where we started
 
 `expertise-main` was created on 2026-10-22 from the branch `storage-operations` (commit `6ed910655`), which was built on upstream commit `e70802a01`. That is the history before the Kmic rebase. The older branch name `storage-operations` is kept only so old references still work. Do not add new work to it.
