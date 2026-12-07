@@ -74,10 +74,11 @@ permission judge still runs the older image.
 
 The XTX prefill is stopped and disabled. The older containers `llama-p100-kmic-eb5d302ac` and `llama-p100-single-kmic-eb5d302ac` are not running anymore.
 
-Decode port recipe (two P100): `-ngl 99 -sm tensor -ts 1,1 -c 262144 --parallel 1 --kv-unified -ctk q4_0 -ctv q4_0 -fa on --spec-type draft-mtp
---spec-draft-n-max 2 --jinja --mmproj <mmproj> --no-mmproj-offload`, with `GGML_CUDA_ALLREDUCE=nccl GGML_CUDA_GRAPHS_PRE_VOLTA=3
-LLAMA_KV_F16_SHADOW=1`. The image default is `GGML_CUDA_ALLREDUCE=none`; the Qwen4 numbers were all measured with `nccl`, so set it.
-Peak memory at 262144 with the shadow is 15689 MiB per GPU of 16269.
+Decode port recipe (two P100): `-ngl 99 -sm tensor -ts 1,1 -c 524288 --parallel 1 --kv-unified -ctk q4_0 -ctv q4_0 -fa on --spec-type draft-mtp
+--spec-draft-n-max 2 --jinja --mmproj <mmproj> --no-mmproj-offload`, with `GGML_CUDA_ALLREDUCE=nccl GGML_CUDA_GRAPHS_PRE_VOLTA=3`
+(no `LLAMA_KV_F16_SHADOW`: the shadow is only used up to `-c 270336`). The image default is `GGML_CUDA_ALLREDUCE=none`; the Qwen4 numbers were all measured with `nccl`, so set it.
+Validated with 300 MiB free per GPU: 557056 without the shadow and 270336 with it (ready 15367 to 15447 MiB per GPU at 524288 without it,
+series max 15869 MiB up to 99% of a 553K-token prefill; with the shadow at 262144 the peak is 15689 MiB of 16269).
 
 Prefill (3090) recipe: `-ngl 99 -c 204800 --parallel 1 --kv-unified -ctk q4_0 -ctv q4_0 -fa on -b 2048 -ub 1024 --jinja --spec-type draft-mtp
 --spec-draft-n-max 2 --mmproj <mmproj> --no-mmproj-offload`, no `LLAMA_KV_F16_SHADOW`. MTP is required: a slot file saved without MTP cannot be
