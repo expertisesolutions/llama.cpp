@@ -55,7 +55,6 @@ RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/local.conf \
 
 LABEL summary="Dual CUDA(60;86)+HIP(gfx1100) llama.cpp with GGML_BACKEND_DL for the RTX 3090 + RX 7900 XTX instance" \
       local.source-commit=${SOURCE_COMMIT} \
-      local.source-branch=expertise-main \
-      local.experiment=dual-cuda-hip
+      local.source-branch=expertise-main
 
 CMD ["/bin/bash"]
