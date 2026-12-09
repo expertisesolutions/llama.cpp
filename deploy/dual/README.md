@@ -54,5 +54,3 @@ not set by this recipe. Do not assume any env var works. Verify it against the B
 with `strings -a` on its libs before use, for example:
 
     strings -a /usr/local/lib/libggml-cuda.so | grep -i allreduce
-
-The build itself is done by the plan's todo 2 (on ai-server1), not here.
