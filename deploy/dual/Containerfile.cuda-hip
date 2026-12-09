@@ -1,0 +1,61 @@
+# Dual-backend image recipe. One llama.cpp build with the CUDA and the HIP backends as
+# loadable modules, for one llama-server over an RTX 3090 (CUDA) and an RX 7900 XTX
+# (HIP): mixed NVIDIA + AMD tensor split.
+# Base: ROCm image (cmake, HIP clang). The CUDA toolkit is copied from the NVIDIA devel image.
+# Source: git archive of the tip of expertise-main, unmodified (label = that SHA).
+ARG CUDA_IMAGE=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04
+FROM ${CUDA_IMAGE} AS cuda
+
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y \
+    build-essential cmake ninja-build libcurl4-openssl-dev libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=cuda /usr/local/cuda-12.9 /usr/local/cuda-12.9
+RUN ln -s cuda-12.9 /usr/local/cuda \
+    && ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
+    && echo "/usr/local/cuda/lib64" > /etc/ld.so.conf.d/cuda.conf \
+    && ldconfig
+
+WORKDIR /opt/llama.cpp
+ARG SOURCE_COMMIT
+ARG BUILD_JOBS=32
+COPY src.tar /tmp/src.tar
+RUN tar -x -f /tmp/src.tar -C /opt/llama.cpp && rm /tmp/src.tar
+
+# The libcuda stub is only for linking; it must not be on the runtime library path (the host driver is injected).
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    PATH=/usr/local/cuda/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    cmake -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=ON \
+    -DGGML_BACKEND_DL=ON \
+    -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+    -DCMAKE_CUDA_ARCHITECTURES="60;86" \
+    -DGGML_HIP=ON \
+    -DGPU_TARGETS=gfx1100 \
+    -DGGML_RPC=OFF \
+    -DGGML_NATIVE=OFF \
+    -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_UI=OFF \
+    -DLLAMA_USE_PREBUILT_UI=OFF
+
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    PATH=/usr/local/cuda/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    cmake --build build -j${BUILD_JOBS} \
+    && cmake --install build --prefix /usr/local
+
+RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/local.conf \
+    && echo "/usr/local/lib64" >> /etc/ld.so.conf.d/local.conf \
+    && ldconfig
+
+LABEL summary="EXPERIMENT dual CUDA(60;86)+HIP(gfx1100) with GGML_BACKEND_DL, not for deploy" \
+      local.source-commit=${SOURCE_COMMIT} \
+      local.source-branch=expertise-main \
+      local.experiment=dual-cuda-hip
+
+CMD ["/bin/bash"]
