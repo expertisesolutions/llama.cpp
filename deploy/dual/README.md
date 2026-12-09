@@ -9,8 +9,10 @@ The recipe is a copy of the validated experiment recipe
 unchanged: CUDA 12.9.1 (`nvidia/cuda:12.9.1-devel-ubuntu24.04`, copied into the ROCm
 stage), ROCm 7.2.4 (`rocm/dev-ubuntu-24.04:7.2.4-complete`),
 `CMAKE_CUDA_ARCHITECTURES="60;86"`, `GPU_TARGETS=gfx1100`, `GGML_BACKEND_DL=ON`, and
-the label `local.source-commit=${SOURCE_COMMIT}`. Only the header comment was adapted to
-this directory. The recipe reads its source from `src.tar` in the build context, like the
+the label `local.source-commit=${SOURCE_COMMIT}`. Only the header comment and the
+`summary` label text were adapted to this directory: the experiment recipe's summary
+said "EXPERIMENT ... not for deploy"; the deploy summary names the production
+3090+XTX instance. The recipe reads its source from `src.tar` in the build context, like the
 P100, 3090 and XTX recipes.
 
 ## Build
