@@ -67,6 +67,8 @@ llama.cpp moves fast. The files we change most are `tools/server/server-context.
 
 ## Where we are now
 
+TODO(rebase-kmic-4990369): on the experiment branch `rebase/kmic-4990369-20261224` the base is Kmic `p100-optimizations` `4990369e6`, not `7461904d`; this section and the next one describe `expertise-main`.
+
 On 2026-10-31 we rebased `expertise-main` on Kmic. The new base is the Kmic-68 branch `p100-optimizations`, commit `7461904d` (upstream `d327bf1f0`, b11869, 2026-10-24). Our patches are cherry-picked on top of it.
 
 - The old line of `expertise-main` is archived. It is the branch and the tag `expertise-main-pre-kmic-20261031` (commit `5ce6ae08b`).
