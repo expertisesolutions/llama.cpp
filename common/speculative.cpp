@@ -2101,7 +2101,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return prev_h[seq_id].data();
             }
             const llama_pos i = pos - verify_pos0[seq_id];
-            if (verify_pos0[seq_id] >= 0 && i >= 0 && i < verify_h_rows[seq_id]) {
+            if (!dev_rows && verify_pos0[seq_id] >= 0 && i >= 0 && i < verify_h_rows[seq_id]) {
                 return verify_h[seq_id].data() + (size_t) i * n_embd;
             }
             if (++n_h_miss <= 8) {
@@ -2392,7 +2392,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
-                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                        // the row of the position before the batch, as on the host path (see h_at)
+                        const float * h_first = h_at(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0] - 1);
+                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, h_first);
                     }
                 }
             }
@@ -2483,7 +2485,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
+                std::swap(prev_h[seq_id], pending_h[seq_id]);
+                prev_pos[seq_id] = pending_pos[seq_id];
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                pending_pos[seq_id] = batch_in.tokens[i_batch_end[seq_id]].pos[0];
                 continue;
             }
 
@@ -2835,6 +2840,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
+            pending_pos[seq_id] = verify_pos0[seq_id] + i_h;
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);

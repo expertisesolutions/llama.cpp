@@ -650,9 +650,16 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         if (inp_attn->self_v_rot[il]) {
             v_st = llama_mul_mat_hadamard(ctx0, v_st, inp_attn->self_v_rot[il]);
         }
+        const auto * mctx_cur = inp_attn->mctx;
+        // the per-layer K/V scales build_attn applies before storing (build_attn_scale_kv_inputs)
+        if (ggml_tensor * k_scale = mctx_cur->get_k_scale(il)) {
+            k_st = ggml_div(ctx0, k_st, k_scale);
+        }
+        if (ggml_tensor * v_scale = mctx_cur->get_v_scale(il)) {
+            v_st = ggml_div(ctx0, v_st, v_scale);
+        }
         ggml_build_forward_expand(gf, v_st);
         ggml_build_forward_expand(gf, k_st);
-        const auto * mctx_cur = inp_attn->mctx;
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_st, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_st, inp_attn->get_v_idxs(), il));
         GGML_UNUSED(gate);
