@@ -88,12 +88,12 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
         return false;
     }
 
-#ifdef GGML_USE_HIP
-    return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
-#else
-    // with Turing tensor cores the kernel is compiled for quantized K/V only with an indexed bias, see flash_attn_tile
-    return !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst);
-#endif // GGML_USE_HIP
+    // fork (Kmic P100 line): fattn-tile.cuh is Kmic's, whose kernels read quantized K/V only through the q4_0-direct path of the
+    // F16 instances (ggml_cuda_fattn_tile_q4_0_direct, D 256 GQA 6). Every other tile launch converts K/V to f16 first, so a
+    // q4_0 / q8_0 instance would read the f16 copy with block strides: GGML_ASSERT(nb11 % sizeof(T_K_stride) == 0) in launch_fattn.
+    // The quantized instances are never used: K/V go to the F16 instances, as on Kmic's tip.
+    GGML_UNUSED(cc);
+    return false;
 }
 
 // Whether the tile kernel is preferred over the vector and WMMA kernels for quantized K/V data, the caller checks the GPU.

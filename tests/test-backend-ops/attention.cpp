@@ -1301,6 +1301,18 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 struct ggml_type_pair { ggml_type a, b; };
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // Muse Glimmer 1.5 under -sm tensor on 2 GPUs, per device: D 128, 1 KV head with 16 Q heads (2 KV heads without the split),
+    // q4_0 / q8_0 cache as a view of the KV cache, 3..32 query tokens (speculative verify, short prompts): the tile kernel with a
+    // quantized cache. Aborted on the Kmic P100 line with GGML_ASSERT(nb11 % sizeof(T_K_stride) == 0) in launch_fattn.
+    for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        for (int64_t nh : { 1, 2 }) {
+            for (int64_t nb : { 3, 5, 8, 32 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {16, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, t, t,
+                                                                {0, 2, 1, 3}));
+            }
+        }
+    }
+
     std::default_random_engine rng(0);
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
