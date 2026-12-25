@@ -25,6 +25,13 @@
 // cuBLAS instead, since a 128-row tile leaves most SMs idle there. GGML_CUDA_GEMM_FOLD=0 falls back
 // to cuBLAS COMPUTE_16F.
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "gemm-fold.cuh"
 #include "mmvq.cuh"
 

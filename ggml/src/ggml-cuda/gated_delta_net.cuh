@@ -1,4 +1,10 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
@@ -36,3 +42,25 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 void ggml_cuda_gdn_gather_reset();
 void ggml_cuda_gdn_gather_register(const ggml_tensor * gdn, const float * base, const int32_t * idx, int64_t row);
 bool ggml_cuda_gdn_gather_lookup(const ggml_tensor * consumer, const float ** base, const int32_t ** idx, int64_t * row);
+
+// the inputs that the kernel computes itself: q and k as rms_norm + scale of the raw rows, beta as the sigmoid of
+// the logits, the gate as softplus(alpha + dt)*a. alpha has the strides of beta
+struct ggml_cuda_gated_delta_net_prologue {
+    const ggml_tensor * q;        // the raw rows, of the type of the q of the gdn
+    const ggml_tensor * k;
+    float               eps;      // of the rms_norm
+    float               qk_scale; // of the scale after it
+    const float *       beta;
+    int64_t             sb1, sb2, sb3;
+    const float *       alpha;
+    const float *       dt;       // [H]
+    const float *       a;        // [H]
+};
+
+// whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
+bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache);
+
+// the gdn with the fused stores and the prologue (see ggml_cuda_try_fuse_gdn_prologue)
+void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                           ggml_cuda_gated_delta_net_fused_cache cache,
+                                           ggml_cuda_gated_delta_net_prologue pro);

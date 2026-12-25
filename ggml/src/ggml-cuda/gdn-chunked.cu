@@ -4,6 +4,13 @@
 //   GGML_CUDA_GDN_CHUNKED=2  chunked form, K K^T / Q K^T and the state update in fp64
 //   GGML_CUDA_GDN_REF=1      sequential recurrence with an fp64 state: an accuracy reference only
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 #include <cstdint>
 #include <cstdlib>

@@ -1,3 +1,10 @@
+#include "common-arch.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
 #include "scale.cuh"
 #include "convert.cuh"
 

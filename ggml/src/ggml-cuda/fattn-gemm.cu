@@ -28,6 +28,13 @@
 // costs 512 MiB per GPU at 262144 context.
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "fattn-common.cuh"   // FATTN_KQ_MAX_OFFSET
 #include "fattn-gemm.cuh"
 #include "convert.cuh"

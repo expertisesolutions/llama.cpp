@@ -1,3 +1,10 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include <unordered_map>
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
@@ -512,7 +519,7 @@ struct ggml_cuda_gdn_alt_args {
 bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_args & a);
 bool ggml_cuda_gdn_alt_will_run(const ggml_cuda_gdn_alt_args & a);
 
-static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
+static ggml_cuda_gdn_mma_args<float> ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -692,7 +699,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // upstream's tensor-core chunked kernels (Ampere and later only; never taken on Pascal)
     if (!fuse_in && s_idx == nullptr) {
         if (!src_pend) {
-            ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+            ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor(dst);
             args.state_out = state_d;
             if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
                 return;
@@ -700,7 +707,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         } else if (!rep.keep && rep.st[0] == nullptr) {
             // the chunked kernels do not replay: replay the pending tokens into the state output, then run the new
             // tokens from there in place (each thread reads and writes the same state elements)
-            ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+            ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor(dst);
             args.state     = state_d;
             args.state_out = state_d;
             if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {

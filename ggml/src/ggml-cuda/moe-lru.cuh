@@ -3,6 +3,13 @@
 // fills, assembly prefetch and the victim stash. Ported from wispoffates/llama.cpp (p100-series) with the 10-31 decode/prefill
 // work; how it works: p100-docs/MOE.md.
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 struct lru_fill_desc {
     char * src; char * pool;

@@ -1,6 +1,13 @@
 // The pre-12-03 expert-bounds MUL_MAT_ID ids helper (p100-moe mmid.cu at the merge), kept for the tile GEMM (tile-mm.cu):
 // upstream now emits per-tile specs instead of per-expert bounds.
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "mmid-bounds.cuh"
 namespace {
 

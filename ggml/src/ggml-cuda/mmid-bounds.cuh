@@ -1,5 +1,12 @@
 #pragma once
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // expert-bounds variant of ggml_cuda_launch_mm_ids_helper (mmid-bounds.cu), used by the tile GEMM
 void ggml_cuda_launch_mm_ids_helper_bounds(

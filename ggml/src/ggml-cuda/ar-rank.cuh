@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // p100-series: per-device two-GPU AllReduce for the meta backend's threaded dispatch (see ar-rank.cu)
 struct ggml_cuda_ar_rank_ctx;

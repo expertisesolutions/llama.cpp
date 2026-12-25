@@ -8,6 +8,13 @@
 // The rms factor is applied after the dots (rms_norm is a per-stream scalar), so x is quantized before it; the sums run in
 // fp32 in a fixed order (deterministic; the order differs from the unfused graph's).
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "hc-mix.cuh"
 #include "unary.cuh"
 

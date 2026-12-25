@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // Fused quantized x f32 tile GEMM for Pascal at 9..80 columns (n-gram / draft verify batches, short prompts), in place of
 // dequantize -> fp16 -> cuBLAS hgemm. Handles q6_K, q5_K, q4_K, q8_0 and q4_0. Returns false if it does not handle the shape. See tile-mm.cu.
