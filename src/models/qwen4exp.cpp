@@ -1241,7 +1241,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     const int64_t n_sel_all = kpool*n_top_pool + inp_kpool->tail_idxs->ne[0];
     const int64_t n_gpad    = GGML_PAD(n_sel_all, 256);
     static const bool gather_always = [] { const char * e = getenv("LLAMA_QSA_GATHER_ALWAYS"); return e && atoi(e) != 0; }();   // test: also when the selection is every cell
-    if (qsa_gather && (inp_kpool->n_kv > n_gpad || gather_always)) {
+    // the K/V rows probe (see resolve_fused_ops) needs the masked path that a short cache takes
+    if (qsa_gather && !cparams.probe_kv_rows && (inp_kpool->n_kv > n_gpad || gather_always)) {
         const int64_t n_kv = inp_kpool->n_kv;
         GGML_ASSERT(qsa_g.empty());
         for (int64_t t0 = 0; t0 < n_tokens; t0 += gchunk) {
