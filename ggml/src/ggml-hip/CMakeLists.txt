@@ -63,6 +63,9 @@ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # NVIDIA-only sources: cuBLAS/driver-API GEMM paths and sm_60 inline asm (their headers stub them out under HIP).
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunked|mmvq-f16|mm|mm-small-k)\\.cu$")
+# p100-series sources that are CUDA-only (their headers stub them out under HIP, so callers keep the generic route):
+# ar-rank: two-GPU P2P AllReduce written in PTX (ld/st.volatile.global, %globaltimer) and __ldcg.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/ar-rank\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
