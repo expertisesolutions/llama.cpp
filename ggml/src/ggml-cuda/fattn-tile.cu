@@ -138,6 +138,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+#if !defined(GGML_USE_HIP)
     if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
@@ -152,6 +153,11 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
             }
         }
     }
+#else
+    // HIP: the q4_0 / q8_0 tile instances are not built (ggml-hip/CMakeLists.txt). Kmic's tile kernel has no q8_0 tile loader and its
+    // q4_0 loader takes neither the sparse (indirect) K/V rows nor the AMD tile widths, so they do not compile for HIP; can_use_quant()
+    // is false anyway, and a quantized K/V is converted to F16 below, as on CUDA.
+#endif // !defined(GGML_USE_HIP)
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {

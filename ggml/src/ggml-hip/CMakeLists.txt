@@ -79,6 +79,9 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
 ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# No q4_0 / q8_0 tile instances: Kmic's tile kernel (fattn-tile.cuh) cannot build them for HIP (sparse K/V rows, AMD tile widths)
+# and never launches them (ggml_cuda_flash_attn_ext_tile_can_use_quant is false; fattn-tile.cu does not reference them under HIP).
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/template-instances/fattn-tile-instance-(q4_0-q4_0|q8_0-q8_0)-.*\\.cu$")
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
