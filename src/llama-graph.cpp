@@ -39,9 +39,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         bool force_f16 = false,
-        // the compact I32 mask is opt-in: only the plain KV attention input (build_attn_inp_kv_impl) reads it,
-        // other inputs (iSWA row pruning, indexed/rel-pos bias, top-k masks) need the dense f16 mask
-        bool allow_compact = false) {
+        // allow_compact = false: inputs whose readers need the dense f16 mask, e.g. an indexed (rel-pos) bias
+        // (ggml_flash_attn_ext_set_bias_validate requires an f16 mask)
+        bool allow_compact = true) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
@@ -130,7 +130,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_compact = false) {
+        bool allow_compact = true) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -5018,14 +5018,16 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams,
+                /*force_f16 =*/ false, /*allow_compact =*/ false);
     }
 
     {
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams,
+                /*force_f16 =*/ false, /*allow_compact =*/ false);
     }
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
