@@ -820,6 +820,7 @@ static void mul_mat_vec_f_cuda(
 }
 
 
+#if !defined(GGML_USE_HIP)
 // p100-series: f32 matvec with few rows and long K (Flash-Next hc inject 10240 -> 4, GDN alpha/beta 2560 -> 24 per GPU). The
 // general kernel gives a row one block, so 4-24 blocks run on 56 SMs. Here each row is cut into chunks, one block per chunk;
 // the last block to finish adds the chunk partials of every row in chunk order (deterministic, run to run). Differs from the
@@ -1089,6 +1090,22 @@ static bool mmvf_fewrows(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         (float *) dst->data, part_dev[dev], done_dev[dev], ncols4, (int64_t) (src0->nb[1]/16), nchunks, chunk4, (int) ne01);
     return true;
 }
+#else
+// HIP: the few-rows, GDN gate and gate-mul matvecs above are Pascal paths (mmvf_fewrows runs below Volta only) whose last block
+// reads the other blocks' partials with __ldcg, which HIP lacks. Not built: "not handled", so MUL_MAT and the unfused ops run as usual.
+bool ggml_cuda_mmvf_gdn_gate(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
+                             ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_mmvf_gate_mul(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
+static bool mmvf_fewrows(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+#endif // !defined(GGML_USE_HIP)
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
