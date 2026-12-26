@@ -68,6 +68,8 @@ list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunke
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/ar-rank\\.cu$")
 # tile-mm, mmid-bounds: the Pascal tile GEMM and its ids helper (32-lane shuffle / ballot masks).
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(tile-mm|mmid-bounds)\\.cu$")
+# hc-mix: the HC_MIX kernels (32-lane shuffle masks); HIP reports the op unsupported, the CPU backend runs it.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/hc-mix\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
