@@ -948,30 +948,55 @@ static void mmvq_f16_q4_K_nc(const int64_t nc, F && f) {
     }
 }
 
+// q4_K on large matrices: 8 rows per warp (2 warps, 2 blocks per SM) instead of 4 (2 warps, 6 blocks per SM). Measured on a
+// P100 at the Muse Glimmer 1.5 per-GPU shapes (test-backend-ops perf, 3..16 columns): FFN 6656x9984 and 9984x6656 -11..-24%,
+// lm head 6656x101024 -16..-19%, DFlash fc 33280x6656 -28%; worse with few rows (2048: +9%, 128: 3.4x) or a short K (2048: +7%),
+// which keep 4 rows per warp. Each row's arithmetic and summation order are the same in both, so the results are identical.
+// GGML_CUDA_MMVQ_F16_Q4K_WIDE=0 keeps 4 rows per warp everywhere.
+static bool mmvq_f16_q4_K_wide(const int64_t rows, const int64_t K) {
+    static const bool enabled = [] { const char * s = getenv("GGML_CUDA_MMVQ_F16_Q4K_WIDE"); return !s || atoi(s) != 0; }();
+    return enabled && rows >= 4096 && K >= 4096;
+}
+
 static void mmvq_f16_q4_K_launch(const uint8_t * W, const uint8_t * W2, const int64_t row_bytes, const __half * xs, const float * sc,
                                  float * Y, const int64_t sy, const int64_t rows, const int64_t K, const int64_t ncols,
                                  const bool glu, cudaStream_t stream) {
     const int nw = (int) ((K + MMVQ_F16_WIN - 1)/MMVQ_F16_WIN);
+    const bool wide = mmvq_f16_q4_K_wide(rows, K);
     mmvq_f16_columns(ncols, [&](const int64_t c0, const int64_t nc) {
         mmvq_f16_q4_K_nc(nc, [&](auto ncc) {
             constexpr int NC = decltype(ncc)::value;
+            auto go = [&](auto rpw_c, auto nwt_c, auto minb_c, auto ks_c) {
+                constexpr int  RPW  = decltype(rpw_c)::value;
+                constexpr int  NWT  = decltype(nwt_c)::value;
+                constexpr int  MINB = decltype(minb_c)::value;
+                constexpr bool KS   = decltype(ks_c)::value;
+                if (glu) {
+                    constexpr int RG = RPW < 2 ? 2 : RPW;
+                    const int g = (int) ((rows + NWT*(RG/2) - 1)/(NWT*(RG/2)));
+                    mmvq_f16_q4_K_k<NC, RG, NWT, false, MINB, true><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
+                        W, W2, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+                } else {
+                    const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
+                    mmvq_f16_q4_K_k<NC, RPW, NWT, KS, MINB, false><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
+                        W, nullptr, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+                }
+            };
 #ifdef Q4_SW
-            constexpr int RPW = Q4_RPW, NWT = Q4_NWT, MINB = Q4_MINB;
-            constexpr bool KS = Q4_KS;
+            go(std::integral_constant<int, Q4_RPW>{}, std::integral_constant<int, Q4_NWT>{},
+               std::integral_constant<int, Q4_MINB>{}, std::integral_constant<bool, Q4_KS>{});
 #else
-            constexpr int RPW = 4, NWT = 2, MINB = 6;
-            constexpr bool KS = false;
-#endif
-            if (glu) {
-                constexpr int RG = RPW < 2 ? 2 : RPW;
-                const int g = (int) ((rows + NWT*(RG/2) - 1)/(NWT*(RG/2)));
-                mmvq_f16_q4_K_k<NC, RG, NWT, false, MINB, true><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
-                    W, W2, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
-            } else {
-                const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
-                mmvq_f16_q4_K_k<NC, RPW, NWT, KS, MINB, false><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
-                    W, nullptr, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+            // the wide variant only up to 8 columns per launch (measured; wider tiles would run out of registers)
+            if constexpr (NC <= 8) {
+                if (wide) {
+                    go(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{},
+                       std::integral_constant<int, 2>{}, std::integral_constant<bool, false>{});
+                    return;
+                }
             }
+            go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{},
+               std::integral_constant<int, 6>{}, std::integral_constant<bool, false>{});
+#endif
         });
     });
     CUDA_CHECK(cudaGetLastError());
