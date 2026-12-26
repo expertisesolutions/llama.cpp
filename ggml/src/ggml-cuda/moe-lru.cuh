@@ -19,6 +19,35 @@ struct lru_fill_desc {
 };
 struct lru_fill_descs { lru_fill_desc d[3]; };
 
+#if defined(GGML_USE_HIP)
+// moe-lru.cu is not built for HIP (ggml-hip/CMakeLists.txt): it uses the CUDA driver's stream memory operations
+// (cuStreamWriteValue32 / cuStreamWaitValue32), __ldcg and Pascal copy-engine tuning. The LRU ops are reported unsupported
+// (ggml_backend_cuda_device_supports_op), so no LRU state is ever created: the hooks below are no-ops and the op entry points
+// are unreachable.
+static inline void ggml_cuda_lru_ctx_free(ggml_backend_cuda_context &) {}
+static inline void ggml_cuda_lru_stash_flush_ce(ggml_backend_cuda_context &) {}
+static inline void ggml_cuda_lru_stash_worker_stop(ggml_backend_cuda_context &) {}
+static inline void ggml_cuda_lru_ovl_join(ggml_backend_cuda_context &) {}
+static inline bool ggml_cuda_lru_stash_worker_post(ggml_backend_cuda_context &, uint32_t) { return false; }
+static inline void ggml_cuda_lru_stash_pass(ggml_backend_cuda_context &, int) {}
+static inline void ggml_cuda_lru_ovl_guard(ggml_backend_cuda_context &, const ggml_cgraph *, int) {}
+static inline void ggml_cuda_lru_host_merge(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_fill_n(ggml_backend_cuda_context &, ggml_tensor * const *, int) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_fill(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_drain(ggml_backend_cuda_context &) {}
+static inline bool ggml_cuda_lru_dma_enabled() { return false; }
+static inline void ggml_cuda_lru_decide(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_ce_sync_host(ggml_backend_cuda_context &) {}
+static inline bool ggml_cuda_lru_ce_enabled() { return false; }
+static inline bool ggml_cuda_lru_async_enabled() { return false; }
+static inline void ggml_cuda_lru_assemble_dma(ggml_backend_cuda_context &, ggml_tensor *, cudaStream_t) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_assemble_async(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("moe-lru is CUDA-only"); }
+static inline void ggml_cuda_lru_assemble(ggml_backend_cuda_context &, ggml_tensor *, cudaStream_t = nullptr, int = 32, int = 0) {
+    GGML_ABORT("moe-lru is CUDA-only");
+}
+static inline void ggml_cuda_lru_wait_srcs(ggml_backend_cuda_context &, const ggml_cgraph *, int) {}
+static inline void ggml_cuda_lru_ce_pending_wait(ggml_backend_cuda_context &, const void *) {}
+#else
 // LRU cleanup of a backend context (its destructor)
 void ggml_cuda_lru_ctx_free(ggml_backend_cuda_context & ctx);
 void ggml_cuda_lru_stash_flush_ce(ggml_backend_cuda_context & ctx);
@@ -43,3 +72,4 @@ void ggml_cuda_lru_assemble(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
 void ggml_cuda_lru_wait_srcs(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 // wait on the main stream for a pool still being filled by the copy engines (data == nullptr: all of them)
 void ggml_cuda_lru_ce_pending_wait(ggml_backend_cuda_context & ctx, const void * data);
+#endif // defined(GGML_USE_HIP)

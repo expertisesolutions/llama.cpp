@@ -63,6 +63,15 @@ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # NVIDIA-only sources: cuBLAS/driver-API GEMM paths and sm_60 inline asm (their headers stub them out under HIP).
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunked|mmvq-f16|mm|mm-small-k)\\.cu$")
+# p100-series sources that are CUDA-only (their headers stub them out under HIP, so callers keep the generic route):
+# ar-rank: two-GPU P2P AllReduce written in PTX (ld/st.volatile.global, %globaltimer) and __ldcg.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/ar-rank\\.cu$")
+# tile-mm, mmid-bounds: the Pascal tile GEMM and its ids helper (32-lane shuffle / ballot masks).
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(tile-mm|mmid-bounds)\\.cu$")
+# hc-mix: the HC_MIX kernels (32-lane shuffle masks); HIP reports the op unsupported, the CPU backend runs it.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/hc-mix\\.cu$")
+# moe-lru: the MoE expert cache (CUDA driver stream memory operations, __ldcg); HIP reports the LRU ops unsupported.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/moe-lru\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
@@ -70,6 +79,9 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
 ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# No q4_0 / q8_0 tile instances: Kmic's tile kernel (fattn-tile.cuh) cannot build them for HIP (sparse K/V rows, AMD tile widths)
+# and never launches them (ggml_cuda_flash_attn_ext_tile_can_use_quant is false; fattn-tile.cu does not reference them under HIP).
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/template-instances/fattn-tile-instance-(q4_0-q4_0|q8_0-q8_0)-.*\\.cu$")
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}

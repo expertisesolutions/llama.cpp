@@ -694,6 +694,11 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
     {
         const char * eh = getenv("LLAMA_MOE_LRU_HOST");
         if (eh != nullptr && atoi(eh) >= 0) {
+#ifdef GGML_BACKEND_DL
+            // the host misses call the CPU backend's dot products (ggml_get_type_traits_cpu, ggml_cpu_vec_dot_multi) directly; with
+            // GGML_BACKEND_DL the CPU backend is a module loaded at run time, which libllama does not link
+            LLAMA_LOG_WARN("llama_moe_lru: LLAMA_MOE_LRU_HOST needs the CPU backend linked in (not with GGML_BACKEND_DL), off\n");
+#else
             if (!this->exclusive || refill_ctrl != nullptr) {
                 LLAMA_LOG_WARN("llama_moe_lru: LLAMA_MOE_LRU_HOST needs the exclusive cache without disk refill, off\n");
             } else {
@@ -702,6 +707,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
                 host_every = ee ? std::max(0, atoi(ee)) : 0;
                 host_init(host_buft, model.hparams.n_embd, (int) n_used_h);
             }
+#endif // GGML_BACKEND_DL
         }
     }
 
@@ -774,6 +780,7 @@ struct llama_moe_lru::host_work {
     std::vector<uint8_t> qh;          // [n_ent] SwiGLU output in the down vec_dot type
 };
 
+#ifndef GGML_BACKEND_DL
 void llama_moe_lru::host_init(ggml_backend_buffer_type_t host_buft, int64_t n_embd, int n_used) {
     const int max_ent = GGML_LRU_HOST_MAX_TOK * n_used;
     const size_t a = 64;
@@ -825,6 +832,12 @@ void llama_moe_lru::host_init(ggml_backend_buffer_type_t host_buft, int64_t n_em
     LLAMA_LOG_INFO("llama_moe_lru: host misses on: %d fills per layer and pass, the rest on %d+1 CPU threads (%.1f MiB requests)\n",
                    host_max_fill, hw->n_workers, sz / 1048576.0);
 }
+#else
+// GGML_BACKEND_DL: LLAMA_MOE_LRU_HOST is off (see the llama_moe_lru constructor), so the host requests are never set up
+void llama_moe_lru::host_init(ggml_backend_buffer_type_t, int64_t, int) {
+    GGML_ABORT("llama_moe_lru: host misses are not available with GGML_BACKEND_DL");
+}
+#endif // GGML_BACKEND_DL
 
 static inline void llama_moe_lru_pause() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -897,6 +910,7 @@ void llama_moe_lru::host_dispatch_loop() {
     }
 }
 
+#ifndef GGML_BACKEND_DL
 void llama_moe_lru::host_process(int li) {
     ggml_lru_host_req * r = host_reqs[li];
     const per_layer & L = layers[li];
@@ -1020,6 +1034,12 @@ void llama_moe_lru::host_process(int li) {
         }
     });
 }
+#else
+// GGML_BACKEND_DL: no host requests (see host_init), the dispatch thread is never started
+void llama_moe_lru::host_process(int) {
+    GGML_ABORT("llama_moe_lru: host misses are not available with GGML_BACKEND_DL");
+}
+#endif // GGML_BACKEND_DL
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // slot loan (LLAMA_MOE_LRU_LEND): the ggml-cuda entry points, and lending the borrowed slots out / taking them back
