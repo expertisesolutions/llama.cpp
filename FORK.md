@@ -75,7 +75,9 @@ kept (no force push). The line, in order:
   plus the fixes made inside our merge `6d492d245` that Kmic lacked (`e92bac6c3`) and RPC protocol 11.0.2.
 - `3f0af8275`: merge of upstream `237d04487`. In `ggml-cuda.cu`, `fusion.cu`, `mmvq.cu`, `norm.cu`, `gated_delta_net.cu`, `fattn.cu` and
   `fattn-tile.cuh` Kmic's Pascal paths were kept and upstream's API re-applied, so some upstream CUDA features and fixes in those files are not in
-  this tree (among them BF16 `MUL_MAT` results: `MUL_MAT` q4_K with bf16 src1 and dst writes past dst in `test-backend-ops`).
+  this tree. One visible case: `test-backend-ops` has new upstream `MUL_MAT` cases with bf16 results (`type_dst=bf16`); q4_K with
+  bf16 src1 and dst writes past dst here. It is latent: no llama graph sets a bf16 compute type (`ggml_set_compute_type` is not
+  called in `src/`, `common/` or `tools/server/`), and `cd31a80d0` has no such test case.
 - `f9039cf78`: merge of ggml-org/llama.cpp PR #35579 (meta: cross-device `TOP_K` and `GET_ROWS`), so DFlash and DFlash2 drafts run under
   `--split-mode tensor`. Kmic's threaded dispatch (`GGML_META_THREADS=1`) handles the new syncs.
 - `5f1abd108`: quantized K/V caches go to the F16 tile instances (a q4_0 K/V cache aborted after the upstream merge).
@@ -83,9 +85,27 @@ kept (no force push). The line, in order:
 
 Not included: `exp/dflash-tp-gather-20261225` (meta events, `ALL_GATHER` selector, DFlash step timing): no measured gain.
 
-Until the production checks are done this commit is not pushed and no production image is built from it: Swift-Qwen4 on the P100 decode ports
-with the kv-router, the 3090, XTX and dual CUDA+HIP images (HIP was not compiled), and slot save and restore across images. The RPC protocol is
-12.0.2 and the op numbering changed (`GGML_OP_KV_DEQ_ROWS` moved): do not mix RPC peers or persisted op ids with builds of `cd31a80d0` or older.
+Fixes merged after the validation on ai-server1 (2026-12-26), each with `git merge --no-ff`:
+
+- `fix/kv-rows-probe-20261226` (`1d6e3a741`, merge `d65335a26`): the K/V rows probe also builds the short-cache QSA graph. Before it,
+  qwen4exp (Swift-Qwen4) under `-sm tensor` on 2x P100 aborted at startup (`ggml-backend-meta.cpp:610`): the row-list flash attention
+  of upstream's QSA path (PR #33007) is not supported by CUDA on Pascal, ran on the CPU and left a mirrored result.
+- `fix/hip-build-20261226` (merge `75338e939`): Kmic's Pascal-only units are left out of the HIP build with stubs, and HIP uses
+  upstream `237d04487`'s radix top-k (about 200 lines under `GGML_USE_HIP` to keep in sync at the next upstream merge). CUDA code is
+  unchanged. Compared with `cd31a80d0`, the HIP build has no AMD WMMA/MFMA path for the lightning indexer (lost in `3f0af8275`).
+- `fix/inkling2-rt-20261226` (merge `16a8ab3b8`): only the rel-pos bias input (`build_inp_mem_hybrid_iswa_rel`) opts out of the
+  compact KQ mask; qwen4exp host PLE input only for table types with a `to_float`; QSA pooled keys read in place only when the view
+  covers `n_pool`.
+
+Measured on 2x P100, Swift-Qwen4 production config (`-sm tensor -c 405504 -ctk/-ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2`):
+decode 49.1 t/s on `cd31a80d0`, 58.8 to 60.4 t/s on this line (prefill -3%), same MTP acceptance. The gain is already in
+`20d9e3df9` (our patches on Kmic `4990369e6`, before the upstream merge). The new line is more sensitive to host CPU load:
+with compile jobs on the host its decode fell to about 50 t/s while `cd31a80d0` stayed near 48. Slot files saved by either
+image restore on the other.
+
+Until the production checks are done this line is not pushed and no production image is built from it: the 3090, XTX and dual
+CUDA+HIP images on their GPUs and the KV handoff between the hybrid and the P100 backends. The RPC protocol is 12.0.2 and the op
+numbering changed (`GGML_OP_KV_DEQ_ROWS` moved): do not mix RPC peers or persisted op ids with builds of `cd31a80d0` or older.
 
 ### 2026-10-31: the Kmic rebase
 
