@@ -6,6 +6,8 @@ This directory holds container recipes for the llama-server images of the P100, 
 
 The source of every image is the branch `expertise-main`.
 Its base is Kmic-68 `p100-optimizations`, commit `7461904d` (upstream `d327bf1f0`, b11869, 2026-10-24). Our patches sit on top of that base.
+
+TODO(rebase-kmic-4990369): on the experiment branch `rebase/kmic-4990369-20261224` the base is Kmic `4990369e6`; the image and commit statements below are about `expertise-main`.
 The older branch `storage-operations` is not a build source anymore. See "Older build inputs".
 
 The P100 image and the 3090 image compile the same tree. The recipes apply no patches: all patches are commits in the branch.

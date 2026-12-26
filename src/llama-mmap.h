@@ -40,6 +40,7 @@ struct llama_file {
     void flush_close();
 
     size_t read_alignment() const;
+    const char * path() const;
     bool has_direct_io() const;
 private:
     struct impl;

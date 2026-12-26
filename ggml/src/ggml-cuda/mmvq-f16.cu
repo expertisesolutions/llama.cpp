@@ -1,3 +1,11 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include <mutex>
 #include "mmvq-f16.cuh"
 #include "unary.cuh"
 #include "mmvq.cuh"
@@ -54,6 +62,27 @@ static void mmvq_f16_nc(const int64_t nc, F && f) {
         case 10: f(std::integral_constant<int, 10>{}); break;
         case 11: f(std::integral_constant<int, 11>{}); break;
         case 12: f(std::integral_constant<int, 12>{}); break;
+        default: GGML_ABORT("mmvq_f16: %d columns", (int) nc);
+    }
+}
+
+// MSVC cannot fold a constexpr captured from an enclosing lambda in template-argument position (it
+// reads it through the closure), so extra tags go to the callback as parameters.
+template <typename F, typename... T>
+static void mmvq_f16_nc_fwd(const int64_t nc, F && f, T &&... t) {
+    switch (nc) {
+        case 1:  f(std::integral_constant<int, 1>{},  t...); break;
+        case 2:  f(std::integral_constant<int, 2>{},  t...); break;
+        case 3:  f(std::integral_constant<int, 3>{},  t...); break;
+        case 4:  f(std::integral_constant<int, 4>{},  t...); break;
+        case 5:  f(std::integral_constant<int, 5>{},  t...); break;
+        case 6:  f(std::integral_constant<int, 6>{},  t...); break;
+        case 7:  f(std::integral_constant<int, 7>{},  t...); break;
+        case 8:  f(std::integral_constant<int, 8>{},  t...); break;
+        case 9:  f(std::integral_constant<int, 9>{},  t...); break;
+        case 10: f(std::integral_constant<int, 10>{}, t...); break;
+        case 11: f(std::integral_constant<int, 11>{}, t...); break;
+        case 12: f(std::integral_constant<int, 12>{}, t...); break;
         default: GGML_ABORT("mmvq_f16: %d columns", (int) nc);
     }
 }
@@ -919,30 +948,55 @@ static void mmvq_f16_q4_K_nc(const int64_t nc, F && f) {
     }
 }
 
+// q4_K on large matrices: 8 rows per warp (2 warps, 2 blocks per SM) instead of 4 (2 warps, 6 blocks per SM). Measured on a
+// P100 at the Muse Glimmer 1.5 per-GPU shapes (test-backend-ops perf, 3..16 columns): FFN 6656x9984 and 9984x6656 -11..-24%,
+// lm head 6656x101024 -16..-19%, DFlash fc 33280x6656 -28%; worse with few rows (2048: +9%, 128: 3.4x) or a short K (2048: +7%),
+// which keep 4 rows per warp. Each row's arithmetic and summation order are the same in both, so the results are identical.
+// GGML_CUDA_MMVQ_F16_Q4K_WIDE=0 keeps 4 rows per warp everywhere.
+static bool mmvq_f16_q4_K_wide(const int64_t rows, const int64_t K) {
+    static const bool enabled = [] { const char * s = getenv("GGML_CUDA_MMVQ_F16_Q4K_WIDE"); return !s || atoi(s) != 0; }();
+    return enabled && rows >= 4096 && K >= 4096;
+}
+
 static void mmvq_f16_q4_K_launch(const uint8_t * W, const uint8_t * W2, const int64_t row_bytes, const __half * xs, const float * sc,
                                  float * Y, const int64_t sy, const int64_t rows, const int64_t K, const int64_t ncols,
                                  const bool glu, cudaStream_t stream) {
     const int nw = (int) ((K + MMVQ_F16_WIN - 1)/MMVQ_F16_WIN);
+    const bool wide = mmvq_f16_q4_K_wide(rows, K);
     mmvq_f16_columns(ncols, [&](const int64_t c0, const int64_t nc) {
         mmvq_f16_q4_K_nc(nc, [&](auto ncc) {
             constexpr int NC = decltype(ncc)::value;
+            auto go = [&](auto rpw_c, auto nwt_c, auto minb_c, auto ks_c) {
+                constexpr int  RPW  = decltype(rpw_c)::value;
+                constexpr int  NWT  = decltype(nwt_c)::value;
+                constexpr int  MINB = decltype(minb_c)::value;
+                constexpr bool KS   = decltype(ks_c)::value;
+                if (glu) {
+                    constexpr int RG = RPW < 2 ? 2 : RPW;
+                    const int g = (int) ((rows + NWT*(RG/2) - 1)/(NWT*(RG/2)));
+                    mmvq_f16_q4_K_k<NC, RG, NWT, false, MINB, true><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
+                        W, W2, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+                } else {
+                    const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
+                    mmvq_f16_q4_K_k<NC, RPW, NWT, KS, MINB, false><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
+                        W, nullptr, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+                }
+            };
 #ifdef Q4_SW
-            constexpr int RPW = Q4_RPW, NWT = Q4_NWT, MINB = Q4_MINB;
-            constexpr bool KS = Q4_KS;
+            go(std::integral_constant<int, Q4_RPW>{}, std::integral_constant<int, Q4_NWT>{},
+               std::integral_constant<int, Q4_MINB>{}, std::integral_constant<bool, Q4_KS>{});
 #else
-            constexpr int RPW = 4, NWT = 2, MINB = 6;
-            constexpr bool KS = false;
-#endif
-            if (glu) {
-                constexpr int RG = RPW < 2 ? 2 : RPW;
-                const int g = (int) ((rows + NWT*(RG/2) - 1)/(NWT*(RG/2)));
-                mmvq_f16_q4_K_k<NC, RG, NWT, false, MINB, true><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
-                    W, W2, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
-            } else {
-                const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
-                mmvq_f16_q4_K_k<NC, RPW, NWT, KS, MINB, false><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
-                    W, nullptr, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
+            // the wide variant only up to 8 columns per launch (measured; wider tiles would run out of registers)
+            if constexpr (NC <= 8) {
+                if (wide) {
+                    go(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{},
+                       std::integral_constant<int, 2>{}, std::integral_constant<bool, false>{});
+                    return;
+                }
             }
+            go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{},
+               std::integral_constant<int, 6>{}, std::integral_constant<bool, false>{});
+#endif
         });
     });
     CUDA_CHECK(cudaGetLastError());
@@ -1416,7 +1470,9 @@ static void mmvq_f16_32_launch(const bool q8, const uint8_t * W, const uint8_t *
         auto go = [&](auto q8t, auto ncc) {
             constexpr bool Q8 = decltype(q8t)::value;
             constexpr int NC = decltype(ncc)::value;
-            auto run = [&](auto rpwt, auto nwtt) {
+            auto run = [&](auto q8t, auto ncc, auto rpwt, auto nwtt) {
+                constexpr bool Q8 = decltype(q8t)::value;
+                constexpr int NC = decltype(ncc)::value;
                 constexpr int RPW = decltype(rpwt)::value, NWT = decltype(nwtt)::value, MINB = 12/NWT;
                 const int g = (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
                 if constexpr (RPW <= 4) { if (glu) {
@@ -1433,9 +1489,9 @@ static void mmvq_f16_32_launch(const bool q8, const uint8_t * W, const uint8_t *
             const int nwt = cfg ? cfg%10 : K32_NWT(Q8, NC);
             using I1 = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>;
             using I4 = std::integral_constant<int, 4>; using I8 = std::integral_constant<int, 8>;
-            if (rpw == 2) { if (nwt == 1) run(I2{}, I1{}); else if (nwt == 2) run(I2{}, I2{}); else run(I2{}, I4{}); }
-            else if (rpw == 4) { if (nwt == 1) run(I4{}, I1{}); else if (nwt == 2) run(I4{}, I2{}); else run(I4{}, I4{}); }
-            else { if (nwt == 1) run(I8{}, I1{}); else if (nwt == 2) run(I8{}, I2{}); else run(I8{}, I4{}); }
+            if (rpw == 2) { if (nwt == 1) run(q8t, ncc, I2{}, I1{}); else if (nwt == 2) run(q8t, ncc, I2{}, I2{}); else run(q8t, ncc, I2{}, I4{}); }
+            else if (rpw == 4) { if (nwt == 1) run(q8t, ncc, I4{}, I1{}); else if (nwt == 2) run(q8t, ncc, I4{}, I2{}); else run(q8t, ncc, I4{}, I4{}); }
+            else { if (nwt == 1) run(q8t, ncc, I8{}, I1{}); else if (nwt == 2) run(q8t, ncc, I8{}, I2{}); else run(q8t, ncc, I8{}, I4{}); }
         };
         auto gq = [&](auto ncc) { if (q8) go(std::true_type{}, ncc); else go(std::false_type{}, ncc); };
         switch (n) {
@@ -1713,8 +1769,8 @@ static void mmvq_f16_s32_launch(const uint8_t * W, const uint8_t * W2, const int
     const int nw = (int) ((K + MMVQ_F16_WIN - 1)/MMVQ_F16_WIN);
     mmvq_f16_columns(ncols, [&](const int64_t c0, const int64_t n) {
         mmvq_s32_nc(n, [&](auto ncc) {
-            constexpr int NC = decltype(ncc)::value;
-            auto go = [&](auto rpw, auto nwt, auto ks, auto minb, auto gl) {
+            auto go = [&](auto ncc, auto rpw, auto nwt, auto ks, auto minb, auto gl) {
+                constexpr int NC = decltype(ncc)::value;
                 constexpr int RPW = decltype(rpw)::value, NWT = decltype(nwt)::value, MINB = decltype(minb)::value;
                 constexpr bool KS = decltype(ks)::value, GL = decltype(gl)::value;
                 const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*(GL ? RPW/2 : RPW) - 1)/(NWT*(GL ? RPW/2 : RPW)));
@@ -1722,10 +1778,10 @@ static void mmvq_f16_s32_launch(const uint8_t * W, const uint8_t * W2, const int
                     W, W2, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
             };
             if (glu) {
-                go(std::integral_constant<int, H_RPW ? H_RPW : 4>{}, std::integral_constant<int, H_NWT ? H_NWT : 1>{}, std::false_type{},
+                go(ncc, std::integral_constant<int, H_RPW ? H_RPW : 4>{}, std::integral_constant<int, H_NWT ? H_NWT : 1>{}, std::false_type{},
                    std::integral_constant<int, H_MINB ? H_MINB : 8>{}, std::true_type{});
             } else {
-                go(std::integral_constant<int, H_RPW ? H_RPW : 4>{}, std::integral_constant<int, H_NWT ? H_NWT : 1>{}, std::false_type{},
+                go(ncc, std::integral_constant<int, H_RPW ? H_RPW : 4>{}, std::integral_constant<int, H_NWT ? H_NWT : 1>{}, std::false_type{},
                    std::integral_constant<int, H_MINB ? H_MINB : 8>{}, std::false_type{});
             }
         });
@@ -2148,7 +2204,9 @@ static bool mmvq_f16_gen_takes(const ggml_type t, const int64_t ncols) {
         return true;
     }
     switch (t) {
-        case GGML_TYPE_Q2_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q5_K: // from 1 column: 27B Q5_K_M decode KLD vs fp32 0.00300 -> 0.00178, tg256 +5% (OPTLOG 317)
+            return ncols >= 1;
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q4_K: case GGML_TYPE_MXFP4:
             return ncols >= 2;
         case GGML_TYPE_Q3_K:
             return ncols >= 3;
@@ -2198,6 +2256,26 @@ static void mmvq_f16_gen_columns(const int64_t ncols, F && f) {
             case 6: f(c0, std::integral_constant<int, 6>{}); break;
             case 7: f(c0, std::integral_constant<int, 7>{}); break;
             case 8: f(c0, std::integral_constant<int, 8>{}); break;
+            default: GGML_ABORT("mmvq_f16_gen: %d columns", (int) n);
+        }
+    }
+}
+
+// See mmvq_f16_nc_fwd: extra tags are forwarded to the callback as parameters.
+template <typename F, typename... T>
+static void mmvq_f16_gen_columns_fwd(const int64_t ncols, F && f, T &&... t) {
+    const int64_t n0 = ncols <= 8 ? ncols : (ncols + 1)/2;
+    for (int64_t c0 = 0; c0 < ncols; c0 += n0) {
+        const int64_t n = std::min(n0, ncols - c0);
+        switch (n) {
+            case 1: f(c0, std::integral_constant<int, 1>{}, t...); break;
+            case 2: f(c0, std::integral_constant<int, 2>{}, t...); break;
+            case 3: f(c0, std::integral_constant<int, 3>{}, t...); break;
+            case 4: f(c0, std::integral_constant<int, 4>{}, t...); break;
+            case 5: f(c0, std::integral_constant<int, 5>{}, t...); break;
+            case 6: f(c0, std::integral_constant<int, 6>{}, t...); break;
+            case 7: f(c0, std::integral_constant<int, 7>{}, t...); break;
+            case 8: f(c0, std::integral_constant<int, 8>{}, t...); break;
             default: GGML_ABORT("mmvq_f16_gen: %d columns", (int) n);
         }
     }
@@ -2783,8 +2861,8 @@ static void mmvq_f16_gen_launch(const ggml_type type, const uint8_t * W, const u
         return;
     }
     mmvq_f16_gen_dispatch(type, [&](auto tt) {
-        constexpr ggml_type T = decltype(tt)::value;
-        mmvq_f16_gen_columns(ncols, [&](const int64_t c0, auto ncc) {
+        mmvq_f16_gen_columns_fwd(ncols, [&](const int64_t c0, auto ncc, auto ttc) {
+            constexpr ggml_type T = decltype(ttc)::value;
             constexpr int NC = decltype(ncc)::value;
             constexpr int RPW = NC <= 4 ? 4 : 2, NWT = 2;
             if (glu) {
@@ -2796,7 +2874,7 @@ static void mmvq_f16_gen_launch(const ggml_type type, const uint8_t * W, const u
                 mmvq_f16_gen<T, NC, RPW, NWT, false><<<g, dim3(WARP_SIZE, NWT), 0, stream>>>(
                     W, nullptr, row_bytes, xs + c0*K, sc + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
             }
-        });
+        }, tt);
     });
     CUDA_CHECK(cudaGetLastError());
 }
@@ -2814,8 +2892,10 @@ struct mmvq_f16_cache {
     int                 device = -1; // the buffer's device: a freed context's address can be reused by one on another GPU
 };
 static std::unordered_map<const ggml_backend_cuda_context *, mmvq_f16_cache> mmvq_f16_caches;
+static std::mutex mmvq_f16_caches_mtx;   // the meta backend's device threads look up their contexts at once
 
 void ggml_cuda_mmvq_f16_invalidate(ggml_backend_cuda_context & ctx) {
+    std::lock_guard<std::mutex> lock(mmvq_f16_caches_mtx);
     auto it = mmvq_f16_caches.find(&ctx);
     if (it != mmvq_f16_caches.end()) {
         it->second.src1 = nullptr;
@@ -2874,6 +2954,13 @@ bool ggml_cuda_mmvq_f16_gdn_gate(ggml_backend_cuda_context & ctx, const ggml_ten
         });
     });
     CUDA_CHECK(cudaGetLastError());
+    if (ncols < mm_a->ne[1]) {
+        // the GDN gate and beta that feed the recurrent state run on the whole padded width with
+        // no n_active check of their own; zero the columns the kernel above left unwritten so a
+        // padded verify does not carry stale compute-buffer bytes into the recurrent snapshot
+        CUDA_CHECK(cudaMemsetAsync(Y + ncols*ra, 0, (size_t) (mm_a->ne[1] - ncols) * ra * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(g.Y2 + ncols*rb, 0, (size_t) (mm_b->ne[1] - ncols) * rb * sizeof(float), stream));
+    }
     return true;
 }
 
@@ -2902,8 +2989,12 @@ bool ggml_cuda_mmvq_f16_glu(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t sy = dst->nb[1]/sizeof(float);
     constexpr int ORW = MMVQ_F16_RPW/2;
     cudaStream_t stream = ctx.stream();
+    const int64_t full = mm_gate->ne[1];
     if (wg->type != GGML_TYPE_Q6_K) {
         mmvq_f16_gen_launch(wg->type, W, g.W2, wg->nb[1], xs_ptr, sc_ptr, Y, sy, rows, K, ncols, true, stream);
+        if (ncols < full) {
+            CUDA_CHECK(cudaMemsetAsync(Y + ncols*sy, 0, (size_t) (full - ncols) * sy * sizeof(float), stream));
+        }
         return true;
     }
     const int64_t rb = wg->nb[1];
@@ -2919,6 +3010,11 @@ bool ggml_cuda_mmvq_f16_glu(ggml_backend_cuda_context & ctx, const ggml_tensor *
         });
     });
     CUDA_CHECK(cudaGetLastError());
+    if (ncols < full) {
+        // this FFN output does not feed GDN, but a short verify's unwritten columns still hold
+        // stale compute-buffer bytes; zero them for the same reason as ggml_cuda_mmvq_f16_gdn_gate
+        CUDA_CHECK(cudaMemsetAsync(Y + ncols*sy, 0, (size_t) (full - ncols) * sy * sizeof(float), stream));
+    }
     return true;
 }
 
@@ -2934,11 +3030,15 @@ static bool mmvq_f16_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1
     const int64_t K = src0->ne[0], rows = src0->ne[1];
     // q6_K: its own kernel (K must hold an even number of blocks); the other types: the generic kernel
     const bool q6 = src0->type == GGML_TYPE_Q6_K;
+    // GGML_CUDA_MMVQ_F16_Q6_MIN: the fewest columns q6_K takes this path with (default 2). 1 also sends single-token
+    // decode here: 3x closer to an all-fp32 run (27B Q5_K_M decode KLD 0.00178 -> 0.00101) but -1.25 t/s on the
+    // all-q6_K 27B Q6_K (tg128 29.82 -> 28.57, ABBA x2), so it stays opt-in (OPTLOG 317).
+    static const int64_t q6_min = [] { const char * s = getenv("GGML_CUDA_MMVQ_F16_Q6_MIN"); return s ? (int64_t) atoll(s) : (int64_t) 2; }();
     if (!q6 && mmvq_f16_gen_type(src0->type) && !mmvq_f16_gen_takes(src0->type, ncols)) {
         return false;
     }
     return !(!enabled || cc >= GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_AMD(cc) || !(q6 || mmvq_f16_gen_type(src0->type)) ||
-            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ncols < (q6 ? 2 : 1) || ncols > MMVQ_F16_MAX_COLS ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ncols < (q6 ? q6_min : 1) || ncols > MMVQ_F16_MAX_COLS ||
             K % (q6 ? 512 : 256) != 0 || rows < min_rows || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             src0->nb[1] != ggml_row_size(src0->type, K) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
             (src1->nb[1] % 16) != 0 || ((uintptr_t) src1->data % 16) != 0 || ((uintptr_t) src0->data % 4) != 0);
@@ -2949,7 +3049,12 @@ static void mmvq_f16_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int nw = (int) ((K + MMVQ_F16_WIN - 1)/MMVQ_F16_WIN);
     cudaStream_t stream = ctx.stream();
 
-    mmvq_f16_cache & cache = mmvq_f16_caches[&ctx];
+    mmvq_f16_cache * cache_p;
+    {
+        std::lock_guard<std::mutex> lock(mmvq_f16_caches_mtx);
+        cache_p = &mmvq_f16_caches[&ctx];   // node-based map: the reference survives later insertions
+    }
+    mmvq_f16_cache & cache = *cache_p;
     if (cache.device != ctx.device) {
         // a stale entry from a destroyed context on another device: its buffer is not usable here
         if (cache.buf) {
@@ -2965,11 +3070,14 @@ static void mmvq_f16_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const bool hit = cache.src1 == src1 && cache.data == src1->data && cache.ncols == ncols && cache.K == K;
     if (!hit) {
         if (cache.cap < need) {
-            if (cache.buf) {
-                CUDA_CHECK(cudaFree(cache.buf)); // synchronizes; only when the buffer grows
-            }
-            CUDA_CHECK(cudaMalloc(&cache.buf, need));
-            cache.cap = need;
+            // no cudaFree here: it synchronizes the device, and a graph whose kernels wait on the expert cache's copy-engine fills
+            // (moe-lru, GGML_CUDA_LRU_CE) deadlocks against the fill worker's driver calls (perplexity -ub 4 hung). The outgrown
+            // buffer may still be read by queued kernels: it is kept (doubling growth, a few MiB, a handful of times at most)
+            const size_t cap = std::max(need, 2*cache.cap);
+            void * nb = nullptr;
+            CUDA_CHECK(cudaMalloc(&nb, cap));
+            cache.buf = nb;
+            cache.cap = cap;
         }
         cache.src1 = src1; cache.data = src1->data; cache.ncols = ncols; cache.K = K;
     }
@@ -3012,16 +3120,16 @@ bool ggml_cuda_mmvq_f16_try(ggml_backend_cuda_context & ctx, const ggml_tensor *
     // warps of a block split K over one row, so there are enough blocks and warps to cover the GPU
     int64_t c0 = 0, nc = ncols; // the column range of the current launch
     auto launch = [&](auto rpw, auto nwt, auto ks, auto minb) {
-        constexpr int  RPW  = decltype(rpw)::value;
-        constexpr int  NWT  = decltype(nwt)::value;
-        constexpr bool KS   = decltype(ks)::value;
-        constexpr int  MINB = decltype(minb)::value;
-        const dim3 bdk(WARP_SIZE, NWT);
-        const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
-        mmvq_f16_nc(nc, [&](auto ncc) {
-            constexpr int NC = decltype(ncc)::value;
+        mmvq_f16_nc_fwd(nc, [&](auto ncc, auto rpw_, auto nwt_, auto ks_, auto minb_) {
+            constexpr int  NC   = decltype(ncc)::value;
+            constexpr int  RPW  = decltype(rpw_)::value;
+            constexpr int  NWT  = decltype(nwt_)::value;
+            constexpr bool KS   = decltype(ks_)::value;
+            constexpr int  MINB = decltype(minb_)::value;
+            const dim3 bdk(WARP_SIZE, NWT);
+            const int g = KS ? (int) ((rows + RPW - 1)/RPW) : (int) ((rows + NWT*RPW - 1)/(NWT*RPW));
             mmvq_f16_q6_K<NC, RPW, NWT, KS, MINB><<<g, bdk, 0, stream>>>(W, src0->nb[1], xs_ptr + c0*K, sc_ptr + c0*nw, Y + c0*sy, sy, (int) rows, (int) K);
-        });
+        }, rpw, nwt, ks, minb);
     };
     using I = std::integral_constant<int, 1>;
     mmvq_f16_columns(ncols, [&](const int64_t c0_, const int64_t n_) {

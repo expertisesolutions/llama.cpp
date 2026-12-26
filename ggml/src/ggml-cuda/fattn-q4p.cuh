@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "fattn-common.cuh"
 #include "active-tokens.cuh"
 
@@ -228,10 +235,6 @@ static __device__ __forceinline__ int fattn_q4p_pv_dim(const int dg, const int j
 
 template <int ncols1, int ncols2, bool OLD, bool KQ8 = false>
 __launch_bounds__(256, (fattn_q4p_cfg<ncols1*ncols2, OLD, KQ8>::MINB))
-// Upstream's fattn_kernel_t passes Q as float2 and element strides: Q in float2 units, mask in half
-// units, K/V in the launch_fattn stride type (char here, so byte strides). The body works on byte
-// strides of char pointers, so they are converted back once here. KV_rows and the indexed bias are
-// not supported (ggml_cuda_fattn_q4p_supported declines them).
 static __global__ void flash_attn_ext_q4p(
         const float2 * __restrict__ Q_f2,
         const char   * __restrict__ K,
@@ -255,17 +258,17 @@ static __global__ void flash_attn_ext_q4p(
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias_unused) {
-    const char * __restrict__ Q     = (const char *) Q_f2;
-    const char * __restrict__ mask  = (const char *) mask_h;
-    const char * __restrict__ sinks = (const char *) sinks_f;
-    const int32_t nb01 = s01*int32_t(sizeof(float2));
-    const int32_t nb02 = s02*int32_t(sizeof(float2));
-    const int32_t nb03 = s03*int32_t(sizeof(float2));
+        const fattn_bias_indexed bias) {
+    // upstream's typed launch ABI (12-03 merge) mapped back to this kernel's byte strides; K/V are launched with
+    // char strides, so nb1x/nb2x are bytes already. No kv_rows and no indexed bias (ggml_cuda_fattn_q4p_supported)
+    GGML_UNUSED(KV_rows); GGML_UNUSED(bias);
+    const char * Q     = (const char *) Q_f2;
+    const char * mask  = (const char *) mask_h;
+    const char * sinks = (const char *) sinks_f;
+    const int32_t nb01 = s01*int32_t(sizeof(float2)), nb02 = s02*int32_t(sizeof(float2)), nb03 = s03*int32_t(sizeof(float2));
     const int32_t nb31 = s31*int32_t(sizeof(half));
-    const int64_t nb32 = s32*int64_t(sizeof(half));
+    const int32_t nb32 = int32_t(s32*int64_t(sizeof(half)));
     const int64_t nb33 = s33*int64_t(sizeof(half));
-    GGML_UNUSED_VARS(KV_rows, bias_unused);
     ggml_cuda_pdl_lc();
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     constexpr int D = FATTN_Q4P_D;
@@ -1065,9 +1068,9 @@ static __global__ void flash_attn_ext_q4p(
             } else {
                 fold();
             }
-        } else
+        } else {
 #pragma unroll 2
-        for (int p = pg; p < p_end; p += NPG) {
+            for (int p = pg; p < p_end; p += NPG) {
             const float    dv = __half2float(__ushort_as_half((unsigned short) nd));
             const uint32_t wv = __byte_perm(nw0, nw1, pv_sel);
             {
@@ -1125,6 +1128,7 @@ static __global__ void flash_attn_ext_q4p(
                         acc[r][j] = fmaf(P[r], y[j], acc[r][j]);
                     }
                 }
+            }
             }
         }
         if constexpr (!NOEB) {
@@ -1231,17 +1235,15 @@ static bool ggml_cuda_fattn_q4p_supported(const ggml_tensor * dst) {
     // GGML_CUDA_FA_Q4P_Q8K=0: q8_0 K (with q4_0 V) back to the generic kernels
     static const bool q8k = [] { const char * s = getenv("GGML_CUDA_FA_Q4P_Q8K"); return !s || atoi(s) != 0; }();
     const bool k_ok = K->type == GGML_TYPE_Q4_0 || (q8k && K->type == GGML_TYPE_Q8_0);
-    if (!k_ok || V->type != GGML_TYPE_Q4_0 || Q->type != GGML_TYPE_F32 || sinks) {
-        return false;
-    }
-    // upstream's kv_rows (src[5]) and indexed bias are not read by this kernel
-    if (dst->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    if (!k_ok || V->type != GGML_TYPE_Q4_0 || Q->type != GGML_TYPE_F32 || sinks || dst->src[5] || dst->src[6] || dst->src[7]) {
         return false;
     }
     if (Q->ne[0] != FATTN_Q4P_D || K->ne[0] != FATTN_Q4P_D || V->ne[0] != FATTN_Q4P_D) {
         return false;
     }
-    if (Q->ne[1] < 1 || Q->ne[1] > 5 || K->ne[2] == 0 || Q->ne[2] != 6*K->ne[2]) {
+    // a GQA ratio that is a multiple of 6: a block takes 6 heads, the kernel finds their KV head as head0/(ne02/ne12) (the QSA gathered
+    // prefill attention has 24 query heads over 2 KV heads a card; it ran in the tile kernel at 1485 vs 858 us a 128-query chunk)
+    if (Q->ne[1] < 1 || Q->ne[1] > 5 || K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0 || (Q->ne[2]/K->ne[2]) % 6 != 0) {
         return false;
     }
     float max_bias = 0.0f, logit_softcap = 0.0f;
@@ -1290,9 +1292,11 @@ static int q4p_half_group() {
 static void ggml_cuda_flash_attn_ext_q4p(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // a fixed-width verify graph may have only its first tokens real (active-tokens.cuh): run the
     // kernel on views of Q and the output that stop there. The mask keeps its rows.
-    const int64_t n_act = ggml_cuda_active_cols(dst->src[0]->ne[1]);
+    ggml_tensor * dst_full = dst;
+    const int64_t n_full = dst->src[0]->ne[1];
+    const int64_t n_act = ggml_cuda_active_cols(n_full);
     ggml_tensor q_act, dst_act;
-    if (n_act < dst->src[0]->ne[1]) {
+    if (n_act < n_full) {
         q_act          = *dst->src[0];
         q_act.ne[1]    = n_act;
         dst_act        = *dst;
@@ -1314,5 +1318,13 @@ static void ggml_cuda_flash_attn_ext_q4p(ggml_backend_cuda_context & ctx, ggml_t
             else                       { ggml_cuda_flash_attn_ext_q4p_case<5, 3>(ctx, dst); }
             break;
         default: GGML_ABORT("fatal error");
+    }
+    if (n_act < n_full) {
+        // columns [n_act, n_full) were never written above and hold stale compute-buffer bytes;
+        // zero them so ops downstream that read the full width (GDN, conv1d) do not see garbage
+        const size_t pad_bytes = (size_t) (n_full - n_act) * dst_full->nb[2];
+        for (int64_t i3 = 0; i3 < dst_full->ne[3]; ++i3) {
+            CUDA_CHECK(cudaMemsetAsync((char *) dst_full->data + i3*dst_full->nb[3] + n_act*dst_full->nb[2], 0, pad_bytes, ctx.stream()));
+        }
     }
 }

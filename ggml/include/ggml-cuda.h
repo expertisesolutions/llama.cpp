@@ -13,6 +13,9 @@ extern "C" {
 #elif defined(GGML_USE_MUSA)
 #define GGML_CUDA_NAME "MUSA"
 #define GGML_CUBLAS_NAME "muBLAS"
+#elif defined(GGML_USE_HGGC)
+#define GGML_CUDA_NAME "HGGC"
+#define GGML_CUBLAS_NAME "ACBLAS"
 #else
 #define GGML_CUDA_NAME "CUDA"
 #define GGML_CUBLAS_NAME "cuBLAS"
@@ -41,6 +44,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+
+// open (true) / close (false) a batch of buffer get/set copies on this thread: copies are issued without a per-call synchronize, closing
+// synchronizes every device that was touched (used by llama's state save / restore with a pinned staging buffer)
+GGML_BACKEND_API void ggml_backend_cuda_copy_batch(bool begin);
 
 #ifdef  __cplusplus
 }

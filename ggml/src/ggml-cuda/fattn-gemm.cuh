@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 #if defined(GGML_USE_HIP)
 // cuBLAS-GEMM flash attention is for pre-Volta NVIDIA only, not built for HIP (fattn-gemm.cu is excluded

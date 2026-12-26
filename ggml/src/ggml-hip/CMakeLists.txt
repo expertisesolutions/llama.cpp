@@ -62,7 +62,7 @@ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # NVIDIA-only sources: cuBLAS/driver-API GEMM paths and sm_60 inline asm (their headers stub them out under HIP).
-list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunked|mmvq-f16)\\.cu$")
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunked|mmvq-f16|mm|mm-small-k)\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
@@ -75,6 +75,8 @@ ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
                          ${GGML_SOURCES_ROCM}
                         )
+
+target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
 
 # TODO: do not use CUDA definitions for HIP
 if (NOT GGML_BACKEND_DL)
@@ -101,10 +103,6 @@ endif()
 
 if (GGML_HIP_NO_VMM)
     add_compile_definitions(GGML_HIP_NO_VMM)
-endif()
-
-if (NOT GGML_HIP_MMQ_MFMA)
-    add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
 endif()
 
 if (GGML_HIP_RCCL)

@@ -1,4 +1,12 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "mmvq.cuh"
+#include "moe-lru.cuh"
 #include "mmvq-f16.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -248,6 +256,12 @@ static constexpr __host__ __device__ bool p100_leg_type(ggml_type type) {
            type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS;
 }
 #define P100_LEG_SMALL_M 2048
+#ifndef P100_IQ3S_ROWS
+#define P100_IQ3S_ROWS 2
+#endif
+#ifndef P100_IQ3S_NWARPS
+#define P100_IQ3S_NWARPS 2
+#endif
 static constexpr __host__ __device__ int p100_leg_nwarps1(ggml_type type, bool small_m) {
     switch (type) {
         case GGML_TYPE_Q4_0:   return small_m ? 4 : 1;
@@ -255,7 +269,10 @@ static constexpr __host__ __device__ int p100_leg_nwarps1(ggml_type type, bool s
         case GGML_TYPE_Q5_1:   return small_m ? 2 : 1;
         case GGML_TYPE_IQ4_NL: return small_m ? 4 : 1;
         case GGML_TYPE_IQ4_XS: return small_m ? 2 : 1;
-        default:               return 2; // q4_1, q8_0: measured best at the default
+        // q8_0 few rows (Flash-Next's hyper-connection projections: 160 rows x 10240 per GPU): 4 warps on 1 row split the long K
+        case GGML_TYPE_Q8_0:   return small_m ? 4 : 2;
+        case GGML_TYPE_IQ3_S:  return P100_IQ3S_NWARPS;
+        default:               return 2; // q4_1: measured best at the default
     }
 }
 static constexpr __host__ __device__ int p100_leg_rows1(ggml_type type, bool small_m) {
@@ -265,10 +282,14 @@ static constexpr __host__ __device__ int p100_leg_rows1(ggml_type type, bool sma
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS: return small_m ? 2 : 4;
+        case GGML_TYPE_Q8_0:   return small_m ? 1 : 2;
+        case GGML_TYPE_IQ3_S:  return P100_IQ3S_ROWS;
         default:               return 2;
     }
 }
 #endif
+
+bool ggml_cuda_ab_alt();
 
 enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GENERIC = 0,
@@ -974,6 +995,9 @@ static __global__ void mul_mat_vec_q(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+
+    mmvq_stage_grid<type>(tid, nwarps*warp_size);
+
     const     int row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
@@ -982,7 +1006,7 @@ static __global__ void mul_mat_vec_q(
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
     if (shared_expert) {
         vx = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = (float *) fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
     }
 
@@ -991,6 +1015,10 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
+    // MoE host-computed misses (LLAMA_MOE_LRU_HOST): slot -1, the host merge writes that entry's output; nothing to read here
+    if (!shared_expert && ncols_dst == 1 && ids && ids[channel_dst] < 0) {
+        return;
+    }
     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
@@ -1556,7 +1584,7 @@ static __global__ void mul_mat_vec_q_moe(
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
         vx = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = (float *) fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
     }
 
@@ -1583,6 +1611,8 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
+    mmvq_stage_grid<type>(threadIdx.y*warp_size + threadIdx.x, blockDim.x*blockDim.y);
+
     const uint32_t token_idx   = threadIdx.y;
     const int      row0        = c_rows_per_block*blockIdx.x;
     const int      blocks_per_row_x = ncols_x / qk;
@@ -1595,6 +1625,9 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
+    if (!shared_expert && ids[channel_dst + token_idx * ids_stride] < 0) {
+        return;   // MoE host-computed miss (slot -1), see above
+    }
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
@@ -1831,6 +1864,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // the 32-value types use small_k on the single-column path to mean "few rows" instead
         if (c_ncols_dst == 1 && (p100_leg_type(type) || p100_kq23_type(type) || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
             use = nrows_x < P100_LEG_SMALL_M;
+            // on by default (+3% decode at 128K, hc down 10240 -> 320); =0: off; =ab: follows GGML_CUDA_AB_FILE (on while the file exists)
+            static const int q8_small = [] { const char * e = getenv("GGML_CUDA_Q8_SMALLM"); return !e ? 1 : strcmp(e, "ab") == 0 ? 2 : atoi(e) != 0; }();
+            if (type == GGML_TYPE_Q8_0 && !(q8_small == 2 ? ggml_cuda_ab_alt() : q8_small != 0)) {
+                use = false;
+            }
         }
 #endif
 
@@ -2095,6 +2133,278 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// MoE expert matvec for very short rows (Flash-Next's down projection under the 2-GPU tensor split: iq4_nl, K = 320 per GPU =
+// 10 blocks = 180 bytes per row). The general kernel gives a row a warp and leaves most lanes idle there (~115 GB/s). Here a warp
+// stages 32 consecutive rows of its expert (contiguous) with coalesced 4-byte loads and each lane computes one row; the integer
+// block sums are the same as vec_dot_iq4_nl_q8_1's and each is scaled the same way, only the order of the per-block float adds
+// differs. GGML_CUDA_MOE_SMALLK=0: the general kernel.
+bool ggml_cuda_ab_alt();
+
+// a warp stages nw words of its rows into shared memory, all loads in flight before the stores (a load-store pair per trip
+// serialised the latencies). 16-byte loads when src and nw allow (4x the bytes in flight: these kernels run one or two blocks
+// per SM, so the bytes in flight per load bound them). GGML_CUDA_SK_V16=0: 4-byte loads only, =ab: follows GGML_CUDA_AB_FILE.
+static __device__ __forceinline__ void sk_stage(const uint32_t * __restrict__ src, uint32_t * xs, const int nw, const int lane, const bool v16) {
+    int i = lane;
+    if (v16 && ((uintptr_t) src & 15) == 0 && (nw & 3) == 0) {
+        const uint4 * s4 = (const uint4 *) src;
+        uint4 * x4 = (uint4 *) xs;
+        const int nw4 = nw/4;
+        constexpr int U = 8;
+        for (; i + 32*(U - 1) < nw4; i += 32*U) {
+            uint4 r[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                r[u] = __ldg(s4 + i + 32*u);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                x4[i + 32*u] = r[u];
+            }
+        }
+        {
+            uint4 r[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (i + 32*u < nw4) {
+                    r[u] = __ldg(s4 + i + 32*u);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (i + 32*u < nw4) {
+                    x4[i + 32*u] = r[u];
+                }
+            }
+        }
+        return;
+    }
+    constexpr int U = 8;
+    for (; i + 32*(U - 1) < nw; i += 32*U) {
+        uint32_t r[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            r[u] = __ldg(src + i + 32*u);
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            xs[i + 32*u] = r[u];
+        }
+    }
+    for (; i < nw; i += 32) {
+        xs[i] = __ldg(src + i);
+    }
+}
+
+static bool sk_v16_on() {
+    static const int env = [] { const char * e = getenv("GGML_CUDA_SK_V16"); return !e ? 1 : strcmp(e, "ab") == 0 ? 2 : atoi(e) != 0; }();
+    return env == 2 ? ggml_cuda_ab_alt() : env != 0;
+}
+
+#define MOE_SK_WARPS 4
+#define MOE_SK_MAXB  16   // up to 16 blocks (K <= 512) per row: 4 warps x 32 rows x 16 x 18 B of shared memory
+static __constant__ int8_t moe_sk_kvalues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// FX: the activation is SWIGLU(x, g) of the f32 inputs (rows of 32*nblk values, row = t*nchannels_y + c % nchannels_y), applied
+// and quantized to q8_1 in the kernel with exactly the operations of unary_gated_op_kernel<op_silu> and quantize_q8_1
+// (bit-identical): the routed experts' SWIGLU -> down projection in one launch instead of three.
+template <bool FX>
+static __global__ void __launch_bounds__(MOE_SK_WARPS*32, 4) k_moe_iq4nl_smallk(
+        const char * __restrict__ vx, const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int nblk, const int nrows, const size_t nb01, const size_t nb02,
+        const int64_t stride_col_y, const int64_t stride_channel_y, const int nchannels_y,
+        const int64_t stride_col_dst, const int64_t stride_channel_dst, const int64_t ids_stride, const bool v16,
+        const float * __restrict__ xg = nullptr, const float * __restrict__ gg = nullptr, const int64_t o0 = 0, const int64_t o1 = 0) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int c = blockIdx.y, t = blockIdx.z;
+    const int32_t e = ids[t*ids_stride + c];
+    if (e < 0) {
+        return;   // host-computed miss (slot -1)
+    }
+    extern __shared__ uint32_t moe_sk_smem[];
+    const int wwords = (int) (32*nb01/4);                     // one warp's 32 rows
+    uint32_t * xs = moe_sk_smem + warp*wwords;
+    uint32_t * ys = moe_sk_smem + MOE_SK_WARPS*wwords;        // the activation, nblk q8_1 blocks
+    __shared__ int kv[16];
+    if (threadIdx.x < 16) {
+        kv[threadIdx.x] = moe_sk_kvalues[threadIdx.x];
+    }
+    if constexpr (FX) {
+        block_q8_1 * yq = (block_q8_1 *) ys;
+        const int64_t arow = (int64_t) t*nchannels_y + c % nchannels_y;
+        for (int b = warp; b < nblk; b += MOE_SK_WARPS) {
+            const int64_t col = 32*b + lane;
+            const float xi = ggml_cuda_op_silu_single(xg[arow*o0 + col]) * gg[arow*o1 + col];
+            float amax = fabsf(xi);
+            float sum  = xi;
+            amax = warp_reduce_max<QK8_1>(amax);
+            sum  = warp_reduce_sum<QK8_1>(sum);
+            const float d = amax / 127.0f;
+            yq[b].qs[lane] = amax == 0.0f ? 0 : roundf(xi / d);
+            if (lane == 0) {
+                yq[b].ds = make_half2(d, sum);
+            }
+        }
+    } else {
+        const block_q8_1 * y = vy + (c % nchannels_y)*stride_channel_y + t*stride_col_y;
+        for (int i = threadIdx.x; i < nblk*(int) (sizeof(block_q8_1)/4); i += blockDim.x) {
+            ys[i] = ((const uint32_t *) y)[i];
+        }
+    }
+    const int r0 = (blockIdx.x*MOE_SK_WARPS + warp)*32;
+    const uint32_t * src = (const uint32_t *) (vx + (size_t) e*nb02 + (size_t) r0*nb01);
+    const int nw = r0 + 32 <= nrows ? wwords : (int) ((nrows - r0 > 0 ? nrows - r0 : 0)*nb01/4);
+    sk_stage(src, xs, nw, lane, v16);
+    __syncthreads();
+    const int row = r0 + lane;
+    if (row >= nrows) {
+        return;
+    }
+    const block_q8_1 * yb = (const block_q8_1 *) ys;
+    const uint8_t * xr = (const uint8_t *) xs + (size_t) lane*nb01;   // 180-byte rows: 2-byte aligned blocks
+    float acc = 0.0f;
+    for (int b = 0; b < nblk; b++) {
+        const uint16_t * bx = (const uint16_t *) (xr + b*18);
+        const float dx = __half2float(__ushort_as_half(bx[0]));
+        const int * q8 = (const int *) yb[b].qs;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint32_t w2 = bx[1 + j];                       // 2 bytes = 4 nibbles: values j*2, j*2+1 (low) and +16 (high)
+            const int lo0 = kv[w2 & 0xF], hi0 = kv[(w2 >> 4) & 0xF], lo1 = kv[(w2 >> 8) & 0xF], hi1 = kv[(w2 >> 12) & 0xF];
+            const char4 a = *(const char4 *) ((const int8_t *) q8 + 0 + 0) ; (void) a;
+            const int8_t * q = (const int8_t *) q8;
+            sumi += lo0*q[2*j] + lo1*q[2*j + 1] + hi0*q[2*j + 16] + hi1*q[2*j + 17];
+        }
+        acc += dx * __low2float(yb[b].ds) * (float) sumi;
+    }
+    dst[t*stride_col_dst + c*stride_channel_dst + row] = acc;
+}
+
+// q8_0 matvec for short rows (K <= 640): Flash-Next's hyper-connection up projection (q8_0, 320 -> 10240, replicated), the shared
+// expert's down projection and the Q8_0 expert down projection under the 2-GPU tensor split. The general kernel gives a row a warp
+// and leaves most lanes idle there (~105-125 GB/s). As k_moe_iq4nl_smallk: a warp stages 32 consecutive rows (coalesced 4-byte
+// loads), each lane computes one row with the same integer block sums as vec_dot_q8_0_q8_1, scaled the same way; only the order
+// of the per-block float adds differs. Plain MUL_MAT (ids == nullptr: one expert, channel 0) or MUL_MAT_ID.
+// GGML_CUDA_Q8_SMALLK=0: the general kernel.
+#define Q8_SK_MAXB 10   // K <= 320 (at K = 640 only 2 warps fit and the general kernel is faster)
+// FX: the activation is f32 x and the kernel applies silu(scale*x + bias) and quantizes it to q8_1 itself, with exactly the
+// operations of scale_silu_f32 and quantize_q8_1 (bit-identical result): the hyper-connection SCALE -> SILU -> MUL_MAT in one
+// launch instead of three.
+template <bool FX>
+static __global__ void __launch_bounds__(128, 4) k_q8_0_smallk(
+        const char * __restrict__ vx, const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int nblk, const int nrows, const size_t nb01, const size_t nb02,
+        const int64_t stride_col_y, const int64_t stride_channel_y, const int nchannels_y,
+        const int64_t stride_col_dst, const int64_t stride_channel_dst, const int64_t ids_stride, const bool v16,
+        const float * __restrict__ xf = nullptr, const float scale = 0.0f, const float bias = 0.0f) {
+    const int nwarps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int c = blockIdx.y, t = blockIdx.z;
+    const int32_t e = ids ? ids[t*ids_stride + c] : 0;
+    if (e < 0) {
+        return;   // host-computed miss (slot -1)
+    }
+    extern __shared__ uint32_t q8_sk_smem[];
+    const int wwords = (int) (32*nb01/4);                     // one warp's 32 rows
+    uint32_t * xs = q8_sk_smem + warp*wwords;
+    uint32_t * ys = q8_sk_smem + nwarps*wwords;               // the activation, nblk q8_1 blocks
+    if constexpr (FX) {
+        block_q8_1 * yq = (block_q8_1 *) ys;
+        for (int b = warp; b < nblk; b += nwarps) {
+            const float tv = scale == 0.0f ? bias : scale * xf[32*b + lane] + bias;
+            const float xi = ggml_cuda_op_silu_single(tv);
+            float amax = fabsf(xi);
+            float sum  = xi;
+            amax = warp_reduce_max<QK8_1>(amax);
+            sum  = warp_reduce_sum<QK8_1>(sum);
+            const float d = amax / 127.0f;
+            yq[b].qs[lane] = amax == 0.0f ? 0 : roundf(xi / d);
+            if (lane == 0) {
+                yq[b].ds = make_half2(d, sum);
+            }
+        }
+    } else {
+        const block_q8_1 * y = vy + (ids ? (c % nchannels_y)*stride_channel_y : 0) + t*stride_col_y;
+        for (int i = threadIdx.x; i < nblk*(int) (sizeof(block_q8_1)/4); i += blockDim.x) {
+            ys[i] = ((const uint32_t *) y)[i];
+        }
+    }
+    const int r0 = (blockIdx.x*nwarps + warp)*32;
+    const uint32_t * src = (const uint32_t *) (vx + (size_t) e*nb02 + (size_t) r0*nb01);
+    const int nw = r0 + 32 <= nrows ? wwords : (int) ((nrows - r0 > 0 ? nrows - r0 : 0)*nb01/4);
+    sk_stage(src, xs, nw, lane, v16);
+    __syncthreads();
+    const int row = r0 + lane;
+    if (row >= nrows) {
+        return;
+    }
+    const block_q8_1 * yb = (const block_q8_1 *) ys;
+    const uint8_t * xr = (const uint8_t *) xs + (size_t) lane*nb01;   // 34-byte blocks: 2-byte aligned
+    float acc = 0.0f;
+    for (int b = 0; b < nblk; b++) {
+        const uint16_t * bx = (const uint16_t *) (xr + b*sizeof(block_q8_0));
+        const float dx = __half2float(__ushort_as_half(bx[0]));
+        const int * q8 = (const int *) yb[b].qs;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int xq = (int) ((uint32_t) bx[1 + 2*j] | ((uint32_t) bx[2 + 2*j] << 16));
+            sumi = ggml_cuda_dp4a(xq, q8[j], sumi);
+        }
+        acc += dx * __low2float(yb[b].ds) * (float) sumi;
+    }
+    dst[t*stride_col_dst + c*stride_channel_dst + row] = acc;
+}
+
+// quantize_q8_1 of SWIGLU(x, g) (rows of ne00 values, padded with zeros to ne0): the operations of unary_gated_op_kernel<op_silu>
+// then quantize_q8_1, so the q8_1 blocks are bit-identical to the unfused pair
+static __global__ void quantize_q8_1_swiglu(const float * __restrict__ x, const float * __restrict__ g, block_q8_1 * __restrict__ y,
+        const int64_t o0, const int64_t o1, const int64_t ne00, const int64_t ne0) {
+    const int64_t i0 = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t row = blockIdx.y;
+    const float xi = i0 < ne00 ? ggml_cuda_op_silu_single(x[row*o0 + i0]) * g[row*o1 + i0] : 0.0f;
+    float amax = fabsf(xi);
+    float sum  = xi;
+    amax = warp_reduce_max<QK8_1>(amax);
+    sum  = warp_reduce_sum<QK8_1>(sum);
+    const float d = amax / 127.0f;
+    const int64_t i_cont = row*ne0 + i0;
+    y[i_cont / QK8_1].qs[i_cont % QK8_1] = amax == 0.0f ? 0 : roundf(xi / d);
+    if (i_cont % QK8_1 == 0) {
+        y[i_cont / QK8_1].ds = make_half2(d, sum);
+    }
+}
+
+// the q8_1 activation does not depend on src0's type (quantize_row_q8_1_cuda ignores it): a matmul of another weight type
+// over the same src1 reuses it (the shared expert's and the routed experts' gate/up). GGML_CUDA_Q8_1_ANYTYPE=0: off, =ab
+static bool q8_1_any_type() {
+    static const int env = [] { const char * e = getenv("GGML_CUDA_Q8_1_ANYTYPE"); return !e ? 1 : strcmp(e, "ab") == 0 ? 2 : atoi(e) != 0; }();
+    return env == 2 ? ggml_cuda_ab_alt() : env != 0;
+}
+
+static bool moe_smallk_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MOE_SMALLK"); return !e || atoi(e) != 0; }();
+    return on;
+}
+
+// p100-series: SWIGLU -> MUL_MAT_ID handover (one host thread per device under the meta backend: thread-local)
+static thread_local ggml_tensor * mmvq_glu_tl          = nullptr;
+static thread_local bool          mmvq_glu_consumed_tl = false;
+
+void ggml_cuda_mmvq_set_glu(ggml_tensor * glu) {
+    mmvq_glu_tl          = glu;
+    mmvq_glu_consumed_tl = false;
+}
+
+bool ggml_cuda_mmvq_take_glu_consumed() {
+    const bool r = mmvq_glu_consumed_tl;
+    mmvq_glu_tl          = nullptr;
+    mmvq_glu_consumed_tl = false;
+    return r;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -2103,6 +2413,17 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     GGML_TENSOR_BINARY_OP_LOCALS;
+
+    // p100-series MoE expert cache (moe-lru.cu): wait for an expert pool the copy engines are still filling (also the fused
+    // gate of a gate/up matvec); a tail assembly is only understood by the tile GEMM
+    GGML_ASSERT(!(src0->op == GGML_OP_LRU_ASSEMBLE && ggml_get_op_params_i32(src0, 5) != 0) &&
+                "tail LRU assembly reached mmvq (only the tile MUL_MAT_ID path handles it)");
+    if (ids) {
+        ggml_cuda_lru_ce_pending_wait(ctx, src0->data);
+        if (fusion && fusion->gate) {
+            ggml_cuda_lru_ce_pending_wait(ctx, fusion->gate->data);
+        }
+    }
 
     cudaStream_t stream = ctx.stream();
 
@@ -2117,8 +2438,8 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
-    const void    * src1_d =                            src1->data; // F32 or BF16
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+    const void    *  src1_d =                            src1->data;
     float         *  dst_d =       (float         *)  dst->data;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
@@ -2200,6 +2521,46 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
+    // a SWIGLU handed over by ggml_cuda_try_fuse (ggml_cuda_mmvq_set_glu): applied inside the IQ4_NL short-row kernel when that
+    // runs, else computed here before anything reads src1
+    ggml_tensor * glu_q = nullptr;
+    if (mmvq_glu_tl != nullptr) {
+        ggml_tensor * glu = mmvq_glu_tl;
+        mmvq_glu_tl = nullptr;
+        mmvq_glu_consumed_tl = true;
+        const ggml_tensor * g0 = glu->src[0];
+        const ggml_tensor * g1 = glu->src[1];
+        if (src1 == glu && ids && !fusion && moe_smallk_on() && src0->type == GGML_TYPE_IQ4_NL && ne00 % QK4_NL == 0 &&
+                ne00/QK4_NL <= MOE_SK_MAXB && src0->nb[1] == (size_t) (ne00/QK4_NL)*18 && src0->nb[1] % 4 == 0 &&
+                src0->nb[2] % 4 == 0 && (uintptr_t) src0->data % 4 == 0 && ne2 == 1 && ne10 == ne00 &&
+                g0->type == GGML_TYPE_F32 && (!g1 || g1->type == GGML_TYPE_F32) && ggml_is_contiguous(glu) &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc < GGML_CUDA_CC_VOLTA) {
+            const float * xg = (const float *) g0->data;
+            const float * gg = g1 ? (const float *) g1->data : xg;
+            const int32_t swapped = ((const int32_t *) glu->op_params)[1];
+            if (!g1) {
+                const int64_t nc = g0->ne[0]/2;
+                xg += swapped ? nc : 0;
+                gg += swapped ? 0 : nc;
+            }
+            const int64_t o0 = g0->nb[1]/sizeof(float);
+            const int64_t o1 = g1 ? g1->nb[1]/sizeof(float) : o0;
+            const dim3 grid((unsigned) ((ne01 + 32*MOE_SK_WARPS - 1)/(32*MOE_SK_WARPS)), (unsigned) ne1, 1);
+            const size_t smem = (size_t) MOE_SK_WARPS*32*src0->nb[1] + (size_t) (ne00/QK4_NL)*sizeof(block_q8_1);
+            k_moe_iq4nl_smallk<true><<<grid, MOE_SK_WARPS*32, smem, stream>>>((const char *) src0->data, nullptr, ids_d, dst_d,
+                (int) (ne00/QK4_NL), (int) ne01, src0->nb[1], src0->nb[2], 0, 0, (int) ne11,
+                (int64_t) (dst->nb[2]/ts_dst), (int64_t) (dst->nb[1]/ts_dst), (int64_t) (ids->nb[1]/ggml_type_size(ids->type)),
+                sk_v16_on(), xg, gg, o0, o1);
+            return;
+        }
+        if (src1 == glu && g0->type == GGML_TYPE_F32 && (!g1 || g1->type == GGML_TYPE_F32) && ggml_is_contiguous(glu) &&
+                ne12 == 1 && ne13 == 1 && ne11a == ne11) {
+            glu_q = glu;   // quantized from its inputs below
+        } else {
+            ggml_cuda_op_swiglu(ctx, glu);
+        }
+    }
+
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_1_bytes  = ne13*ne12 * ne11a*ne10_padded * sizeof(block_q8_1)/QK8_1;
 
@@ -2209,18 +2570,38 @@ void ggml_cuda_mul_mat_vec_q(
     // the cache is invalidated at the start of each graph evaluation.
     const int dev = ggml_cuda_get_device();
 
-    const bool q8_1_hit = ctx.mmvq_q8_1_src1[dev] == src1 &&
+    // a reshape / whole view of the cached node has the same contents (Flash-Next: the routed experts read the shared expert's
+    // input as [K, 1, T]); contents are fixed within a graph evaluation, so the root node + data pointer identify them
+    auto q8_root = [](const ggml_tensor * t) {
+        while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] && t->data == t->src[0]->data &&
+               ggml_nbytes(t) == ggml_nbytes(t->src[0]) && ggml_is_contiguous(t) && ggml_is_contiguous(t->src[0])) {
+            t = t->src[0];
+        }
+        return t;
+    };
+    const bool q8_1_hit = (ctx.mmvq_q8_1_src1[dev] == src1 ||
+                           (ctx.mmvq_q8_1_src1[dev] != nullptr && q8_root(ctx.mmvq_q8_1_src1[dev]) == q8_root(src1))) &&
                           ctx.mmvq_q8_1_data[dev] == src1_d &&
-                          ctx.mmvq_q8_1_type[dev] == src0->type &&
+                          (ctx.mmvq_q8_1_type[dev] == src0->type || q8_1_any_type()) &&
                           ctx.mmvq_q8_1_need[dev] == q8_1_bytes &&
                           ctx.mmvq_q8_1_ptr [dev] != nullptr;
 
-    if (!q8_1_hit) {
-        if (ctx.mmvq_q8_1_cap[dev] < q8_1_bytes) {
-            if (ctx.mmvq_q8_1_ptr[dev] != nullptr) {
-                CUDA_CHECK(cudaFree(ctx.mmvq_q8_1_ptr[dev]));
-                ctx.mmvq_q8_1_ptr[dev] = nullptr;
-            }
+    // the fused swiglu quantization (a down projection's input, read once) goes to its own buffer: in the main slot it evicted the
+    // cached activation that the next matmuls share (Flash-Next: the shared expert's down sat between the shared expert's and the
+    // routed experts' gate/up, so the routed experts quantized the same input again)
+    char * q8_1_glu = nullptr;
+    if (glu_q) {
+        if (ctx.mmvq_q8_1_glu_cap[dev] < q8_1_bytes) {
+            // no cudaFree mid-graph (a device sync: deadlocks against moe-lru copy-engine fills); the old buffer is kept
+            CUDA_CHECK(cudaMalloc(&ctx.mmvq_q8_1_glu_ptr[dev], q8_1_bytes + 16));
+            ctx.mmvq_q8_1_glu_cap[dev] = q8_1_bytes;
+            ctx.mmvq_q8_1_epoch++;
+        }
+        q8_1_glu = (char *) ctx.mmvq_q8_1_glu_ptr[dev];
+    }
+    if (!q8_1_hit || glu_q) {
+        if (!glu_q && ctx.mmvq_q8_1_cap[dev] < q8_1_bytes) {
+            // no cudaFree mid-graph (see above): the outgrown buffer is kept
             // + 16: the Pascal staging reads whole 16-byte units and can run up to 15 bytes past
             // the last block. q8_1_bytes has no slack of its own when ne10 is already a multiple
             // of MATRIX_ROW_PADDING, so without this the read leaves the allocation.
@@ -2234,17 +2615,30 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        // src1 is F32 or BF16 (quantize_row_q8_1_cuda reads either); the cache key below holds the data pointer
-        // and src1 itself, so a change of src1 type always misses
-        quantize_row_q8_1_cuda(src1->data, src1->type, (char *) ctx.mmvq_q8_1_ptr[dev], ne10, s11, s12, s13, ne10_padded, ne11a, ne12, ne13, stream);
-
-        ctx.mmvq_q8_1_src1[dev] = src1;
-        ctx.mmvq_q8_1_data[dev] = src1_d;
-        ctx.mmvq_q8_1_type[dev] = src0->type;
-        ctx.mmvq_q8_1_need[dev] = q8_1_bytes;
+        if (glu_q) {
+            const ggml_tensor * g0 = glu_q->src[0];
+            const ggml_tensor * g1 = glu_q->src[1];
+            const float * xg = (const float *) g0->data;
+            const float * gg = g1 ? (const float *) g1->data : xg;
+            if (!g1) {
+                const int32_t swapped = ((const int32_t *) glu_q->op_params)[1];
+                xg += swapped ? ne10 : 0;
+                gg += swapped ? 0 : ne10;
+            }
+            const int64_t o0 = g0->nb[1]/sizeof(float);
+            const int64_t o1 = g1 ? g1->nb[1]/sizeof(float) : o0;
+            const dim3 nb((unsigned) ((ne10_padded + CUDA_QUANTIZE_BLOCK_SIZE - 1)/CUDA_QUANTIZE_BLOCK_SIZE), (unsigned) ne11a, 1);
+            quantize_q8_1_swiglu<<<nb, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(xg, gg, (block_q8_1 *) q8_1_glu, o0, o1, ne10, ne10_padded);
+        } else {
+            quantize_row_q8_1_cuda(src1_d, src1->type, (char *) ctx.mmvq_q8_1_ptr[dev], ne10, s11, s12, s13, ne10_padded, ne11a, ne12, ne13, stream);
+            ctx.mmvq_q8_1_src1[dev] = src1;
+            ctx.mmvq_q8_1_data[dev] = src1_d;
+            ctx.mmvq_q8_1_type[dev] = src0->type;
+            ctx.mmvq_q8_1_need[dev] = q8_1_bytes;
+        }
     }
 
-    struct { char * get() const { return p; } char * p; } src1_q8_1 { (char *) ctx.mmvq_q8_1_ptr[dev] };
+    struct { char * get() const { return p; } char * p; } src1_q8_1 { glu_q ? q8_1_glu : (char *) ctx.mmvq_q8_1_ptr[dev] };
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -2268,11 +2662,46 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    if (moe_smallk_on() && ids && !fusion && src0->type == GGML_TYPE_IQ4_NL && ne00 % QK4_NL == 0 && ne00/QK4_NL <= MOE_SK_MAXB &&
+            src0->nb[1] == (size_t) (ne00/QK4_NL)*18 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 && (uintptr_t) src0->data % 4 == 0 &&
+            ggml_cuda_info().devices[dev].cc < GGML_CUDA_CC_VOLTA) {
+        const dim3 grid((unsigned) ((ne01 + 32*MOE_SK_WARPS - 1)/(32*MOE_SK_WARPS)), (unsigned) nchannels_dst, (unsigned) ncols_dst);
+        const size_t smem = (size_t) MOE_SK_WARPS*32*src0->nb[1] + (size_t) (ne00/QK4_NL)*sizeof(block_q8_1);
+        k_moe_iq4nl_smallk<false><<<grid, MOE_SK_WARPS*32, smem, stream>>>((const char *) src0->data, (const block_q8_1 *) src1_q8_1.get(), ids_d, dst_d,
+            (int) (ne00/QK4_NL), (int) ne01, src0->nb[1], src0->nb[2], stride_col_y, stride_channel_y, (int) nchannels_y,
+            stride_col_dst, stride_channel_dst, ids_stride, sk_v16_on());
+        return;
+    }
+    static const bool q8_smallk = [] { const char * e = getenv("GGML_CUDA_Q8_SMALLK"); return !e || atoi(e) != 0; }();
+    if (q8_smallk && !fusion && src0->type == GGML_TYPE_Q8_0 && ne00 % QK8_0 == 0 && ne00/QK8_0 <= Q8_SK_MAXB &&
+            src0->nb[1] == (size_t) (ne00/QK8_0)*sizeof(block_q8_0) && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
+            (uintptr_t) src0->data % 4 == 0 && ncols_dst <= MMVQ_MAX_BATCH_SIZE &&
+            (ids || (ne02 == 1 && ne03 == 1 && ne2 == 1 && ne3 == 1)) &&
+            ggml_cuda_info().devices[dev].cc < GGML_CUDA_CC_VOLTA) {
+        // 4 warps of 32 staged rows while that fits in 44 KB of shared memory (K <= 320), else fewer
+        const int nwarps = (int) std::max<size_t>(1, std::min<size_t>(4, (size_t) 45056 / (32*src0->nb[1])));
+        const dim3 grid((unsigned) ((ne01 + 32*nwarps - 1)/(32*nwarps)), (unsigned) (ids ? nchannels_dst : 1), (unsigned) ncols_dst);
+        const size_t smem = (size_t) nwarps*32*src0->nb[1] + (size_t) (ne00/QK8_0)*sizeof(block_q8_1);
+        k_q8_0_smallk<false><<<grid, nwarps*32, smem, stream>>>((const char *) src0->data, (const block_q8_1 *) src1_q8_1.get(), ids_d, dst_d,
+            (int) (ne00/QK8_0), (int) ne01, src0->nb[1], src0->nb[2], stride_col_y, stride_channel_y, (int) nchannels_y,
+            stride_col_dst, stride_channel_dst, ids_stride, sk_v16_on());
+    } else
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+
+    if (!ids && ne1a < ne1) {
+        // columns [ne1a, ne1) were never written above and hold stale compute-buffer bytes; zero
+        // them so ops downstream that read the full width (GDN, conv1d) do not see garbage
+        const size_t pad_bytes = (size_t) (ne1 - ne1a) * s1 * ts_dst;
+        for (int64_t i3 = 0; i3 < ne3; ++i3) {
+            for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                CUDA_CHECK(cudaMemsetAsync((char *) dst_d + (i3*s3 + i2*s2 + ne1a*s1) * ts_dst, 0, pad_bytes, stream));
+            }
+        }
+    }
 }
 
 void ggml_cuda_op_mul_mat_vec_q(
@@ -2390,4 +2819,58 @@ static void ggml_cuda_mul_mat_vec_q_chunks(ggml_backend_cuda_context & ctx, cons
         ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, nullptr, &d);
         c0 += w;
     }
+}
+
+// p100-series: SCALE -> SILU -> MUL_MAT (q8_0, K <= 320, one column) in one launch (k_q8_0_smallk<true>); false when not eligible.
+bool ggml_cuda_q8_smallk_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * sc, const ggml_tensor * silu, ggml_tensor * mm) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * x    = sc->src[0];
+    const int dev = ggml_cuda_get_device();
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != silu || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+            src0->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(silu) || !ggml_is_contiguous(mm) ||
+            silu->ne[1] != 1 || silu->ne[2] != 1 || silu->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src0->ne[0] != silu->ne[0] || src0->ne[0] % QK8_0 != 0 || src0->ne[0]/QK8_0 > Q8_SK_MAXB ||
+            src0->nb[1] != (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) || src0->nb[1] % 4 != 0 || (uintptr_t) src0->data % 4 != 0 ||
+            ggml_cuda_info().devices[dev].cc >= GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    float scale, bias;
+    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1];
+    const int nwarps = (int) std::max<size_t>(1, std::min<size_t>(4, (size_t) 45056 / (32*src0->nb[1])));
+    const dim3 grid((unsigned) ((ne01 + 32*nwarps - 1)/(32*nwarps)), 1, 1);
+    const size_t smem = (size_t) nwarps*32*src0->nb[1] + (size_t) (ne00/QK8_0)*sizeof(block_q8_1);
+    k_q8_0_smallk<true><<<grid, nwarps*32, smem, ctx.stream()>>>((const char *) src0->data, nullptr, nullptr, (float *) mm->data,
+        (int) (ne00/QK8_0), (int) ne01, src0->nb[1], src0->nb[2], 0, 0, 1, 0, 0, 0, sk_v16_on(), (const float *) x->data, scale, bias);
+    return true;
+}
+
+// p100-series: a producer (rms_norm_mul_q8) writes the q8_1 activation of the next one-column MUL_MAT straight into the
+// quantized-activation cache; mmvq then finds it (same keys as its own quantization would set)
+static size_t mmvq_q8_1_bytes_for(const ggml_tensor * src1) {
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    return src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+}
+
+block_q8_1 * ggml_cuda_mmvq_q8_1_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const int dev = ggml_cuda_get_device();
+    const size_t q8_1_bytes = mmvq_q8_1_bytes_for(src1);
+    if (ctx.mmvq_q8_1_cap[dev] < q8_1_bytes) {
+        // no cudaFree mid-graph (a device sync: deadlocks against moe-lru copy-engine fills): the outgrown buffer is kept
+        CUDA_CHECK(cudaMalloc(&ctx.mmvq_q8_1_ptr[dev], q8_1_bytes + 16));
+        ctx.mmvq_q8_1_cap[dev] = q8_1_bytes;
+        ctx.mmvq_q8_1_epoch++;
+    }
+    ctx.mmvq_q8_1_src1[dev] = nullptr;   // invalid until marked
+    return (block_q8_1 *) ctx.mmvq_q8_1_ptr[dev];
+}
+
+void ggml_cuda_mmvq_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0) {
+    const int dev = ggml_cuda_get_device();
+    ctx.mmvq_q8_1_src1[dev] = src1;
+    ctx.mmvq_q8_1_data[dev] = (const float *) src1->data;
+    ctx.mmvq_q8_1_type[dev] = type_src0;
+    ctx.mmvq_q8_1_need[dev] = mmvq_q8_1_bytes_for(src1);
 }
