@@ -6409,8 +6409,10 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
     return &reg;
 }
 
+#if !defined(GGML_USE_HIP) // fattn-gemm.cu and gemm-fold.cu are not built for HIP (NVIDIA SASS modules)
 void ggml_cuda_fa_fold_sass_preload(int dev);     // fattn-gemm.cu
 void ggml_cuda_gemm_fold_sass_preload(int dev);   // gemm-fold.cu
+#endif // !defined(GGML_USE_HIP)
 
 ggml_backend_t ggml_backend_cuda_init(int device) {
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
@@ -6421,8 +6423,10 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     // p100-series: the bank-fixed SASS modules load now, before any graph runs: a cuModuleLoadData on first use mid-graph
     // synchronizes the context under the driver's lock and deadlocked 2-GPU runs against the in-kernel AllReduce (11-22).
     ggml_cuda_set_device(device);
+#if !defined(GGML_USE_HIP)
     ggml_cuda_fa_fold_sass_preload(device);
     ggml_cuda_gemm_fold_sass_preload(device);
+#endif // !defined(GGML_USE_HIP)
 
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
