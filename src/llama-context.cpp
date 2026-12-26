@@ -474,6 +474,7 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.probe_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -885,6 +886,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                     kv_rows_active = true;
                 }
             }
+        }
+        // the probe graph is built at the full cache size, where the k-pool (QSA) layers gather the selected cells and
+        // have no row-list attention; they attend over K/V rows while the cache is short, so probe that graph too
+        if (cparams.fused_kv_rows && model.hparams.indexer_kpool > 0) {
+            cparams.probe_kv_rows = true;
+            resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+            cparams.probe_kv_rows = false;
+            kv_rows_active = kv_rows_active && cparams.fused_kv_rows;
         }
         cparams.auto_fkvr = false;
     }
