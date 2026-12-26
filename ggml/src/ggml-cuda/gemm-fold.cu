@@ -25,6 +25,13 @@
 // cuBLAS instead, since a 128-row tile leaves most SMs idle there. GGML_CUDA_GEMM_FOLD=0 falls back
 // to cuBLAS COMPUTE_16F.
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "gemm-fold.cuh"
 #include "mmvq.cuh"
 
@@ -579,28 +586,45 @@ static int ggml_cuda_gemm_fold_env(const char * name, int def) {
 // operands in one register bank; renaming registers removes most of those stalls without changing any
 // instruction. Loaded once per device; if it fails to load (or GGML_CUDA_GEMM_FOLD_SASS=0), the
 // compiled kernel runs instead.
+static bool       gemm_fold_sass_on() { static const bool on = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_SASS", 1) != 0; return on; }
+static int        gemm_fold_sass_state[GGML_CUDA_MAX_DEVICES][2] = {};   // 0 not tried, 1 loaded, -1 unavailable
+static CUfunction gemm_fold_sass_fn[GGML_CUDA_MAX_DEVICES][2]    = {};
+
+// Loads the module on the current device; preloaded for every device at backend creation (ggml_cuda_sass_preload): loading it
+// on first use mid-graph can deadlock against the in-kernel AllReduce (see fa_fold_sass_load in fattn-gemm.cu).
+static void gemm_fold_sass_load(const int dev, const bool pair) {
+    int & st = gemm_fold_sass_state[dev][pair];
+    if (st != 0) {
+        return;
+    }
+    CUmodule mod;
+    const void * img  = pair ? (const void *) gemm_fold_u2_sass_1 : (const void *) gemm_fold_u2_sass_0;
+    const char * name = pair ? gemm_fold_u2_sass_name_1 : gemm_fold_u2_sass_name_0;
+    st = cuModuleLoadData(&mod, img) == CUDA_SUCCESS && cuModuleGetFunction(&gemm_fold_sass_fn[dev][pair], mod, name) == CUDA_SUCCESS ? 1 : -1;
+    if (st < 0) {
+        GGML_LOG_WARN("%s: bank-fixed u2 SASS unavailable, using the compiled kernel\n", __func__);
+    }
+}
+
+void ggml_cuda_gemm_fold_sass_preload(const int dev) {
+    if (gemm_fold_sass_on()) {
+        gemm_fold_sass_load(dev, false);
+        gemm_fold_sass_load(dev, true);
+    }
+}
+
 static void gemm_fold_launch_u2(const bool pair, const dim3 grid, cudaStream_t stream,
         const half * W, const half * X, const float * cs, float * Y, int M, int N, int K, int64_t sy,
         const half * W2, float * Y2, int Ms, int64_t sy2) {
-    static const bool sass_env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_SASS", 1) != 0;
-    static int        state[GGML_CUDA_MAX_DEVICES][2] = {};   // 0 not tried, 1 loaded, -1 unavailable
-    static CUfunction fn[GGML_CUDA_MAX_DEVICES][2]    = {};
-    if (sass_env) {
+    if (gemm_fold_sass_on()) {
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
-        int & st = state[dev][pair];
-        if (st == 0) {
-            CUmodule mod;
-            const void * img  = pair ? (const void *) gemm_fold_u2_sass_1 : (const void *) gemm_fold_u2_sass_0;
-            const char * name = pair ? gemm_fold_u2_sass_name_1 : gemm_fold_u2_sass_name_0;
-            st = cuModuleLoadData(&mod, img) == CUDA_SUCCESS && cuModuleGetFunction(&fn[dev][pair], mod, name) == CUDA_SUCCESS ? 1 : -1;
-            if (st < 0) {
-                GGML_LOG_WARN("%s: bank-fixed u2 SASS unavailable, using the compiled kernel\n", __func__);
-            }
-        }
+        gemm_fold_sass_load(dev, pair);   // a no-op after the preload
+        const int st = gemm_fold_sass_state[dev][pair];
+        CUfunction * fn = gemm_fold_sass_fn[dev];
         if (st > 0) {
             void * args[] = {&W, &X, &cs, &Y, &M, &N, &K, &sy, &W2, &Y2, &Ms, &sy2};
-            if (cuLaunchKernel(fn[dev][pair], grid.x, grid.y, grid.z, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS) {
+            if (cuLaunchKernel(fn[pair], grid.x, grid.y, grid.z, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS) {
                 GGML_ABORT("cuLaunchKernel failed for the u2 SASS");
             }
             return;
@@ -637,6 +661,18 @@ static int ggml_cuda_gemm_fold_min_rows() {
     return v;
 }
 
+// p100-series: the rows below which a matmul runs in fp32 cuBLAS. A quantized weight with >= GGML_CUDA_GEMM_FOLD_MINROWS_Q rows
+// (knob, default 320; 1024 = off) at >= 1024 tokens fills the SMs too (Flash-Next's shared-expert gate/up, 640 rows a GPU, and hc down,
+// 320 rows: 4345 -> 3859 us, KLD 0.0183 with the shared expert already folded; fp16
+// products folded into fp32 as the other dense matmuls, KLD 0.0177 vs the fp32 path, below the ~0.026 of any summation-order change); f32 weights
+// (the router) keep the fp32 path
+static int64_t gemm_fold_min_rows_for(const ggml_tensor * src0, const ggml_tensor * src1) {
+    if (ggml_is_quantized(src0->type) && src1->ne[1] >= 1024) {
+        return std::min<int64_t>(ggml_cuda_gemm_fold_min_rows(), ggml_knob_i32("GGML_CUDA_GEMM_FOLD_MINROWS_Q", 320));
+    }
+    return ggml_cuda_gemm_fold_min_rows();
+}
+
 static bool ggml_cuda_gemm_fold_eligible(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                          const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -648,7 +684,7 @@ static bool ggml_cuda_gemm_fold_eligible(ggml_backend_cuda_context & ctx, const 
 
 bool ggml_cuda_gemm_fold_wants_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    const ggml_tensor * dst) {
-    return ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) && src0->ne[1] < ggml_cuda_gemm_fold_min_rows();
+    return ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) && src0->ne[1] < gemm_fold_min_rows_for(src0, src1);
 }
 
 // Weight prefetch (see gemm-fold.cuh): per device, which fold weights followed each exchanged matmul
@@ -778,7 +814,7 @@ bool ggml_cuda_gemm_fold_take_partner_done() {
 
 static bool gemm_fold_shape_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                const ggml_tensor * dst) {
-    if (!ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) || src0->ne[1] < ggml_cuda_gemm_fold_min_rows()) {
+    if (!ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) || src0->ne[1] < gemm_fold_min_rows_for(src0, src1)) {
         return false;
     }
     const int64_t K = src0->ne[0];
@@ -875,6 +911,10 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
             gemm_fold_prescale_v<6><<<N, 256, 0, stream>>>(xs, s1, x_alloc.get(), s_alloc.get(), K, ggml_cuda_gemm_fold_xexp());
         } else if (vec && K <= 1024*9) {
             gemm_fold_prescale_v<9><<<N, 256, 0, stream>>>(xs, s1, x_alloc.get(), s_alloc.get(), K, ggml_cuda_gemm_fold_xexp());
+        } else if (vec && K <= 1024*10) {   // Flash-Next's hc down (K = 10240): one read instead of two (866 us a call before)
+            gemm_fold_prescale_v<10><<<N, 256, 0, stream>>>(xs, s1, x_alloc.get(), s_alloc.get(), K, ggml_cuda_gemm_fold_xexp());
+        } else if (vec && K <= 1024*12) {
+            gemm_fold_prescale_v<12><<<N, 256, 0, stream>>>(xs, s1, x_alloc.get(), s_alloc.get(), K, ggml_cuda_gemm_fold_xexp());
         } else {
             gemm_fold_prescale<<<N, 256, 0, stream>>>(xs, s1, x_alloc.get(), s_alloc.get(), K, ggml_cuda_gemm_fold_xexp());
         }
@@ -926,15 +966,20 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         pair_room[ctx.device] = free_b > ((size_t) 3 << 29) ? 1 : -1;
     }
-    if (pt != nullptr && (pair_room[ctx.device] < 0 || gemm_fold_pf[ctx.device].broken)) {
+    // a small partner (<= 64 MiB as f16: Flash-Next's shared-expert up, 3.3 MB) pairs regardless of the room check
+    const bool pt_small = pt != nullptr && (size_t) ggml_nelements(pt->src[0])*sizeof(half) <= ((size_t) 64 << 20) &&
+                          ggml_knob_i32("GGML_CUDA_FOLD_PAIR_SMALL", 1) != 0;
+    if (pt != nullptr && ((pair_room[ctx.device] < 0 && !pt_small) || gemm_fold_pf[ctx.device].broken)) {
         pt = nullptr;
     }
     if (pt != nullptr && u2 && !ctx.xchg_want && M % BM == 0 && pt->op == GGML_OP_MUL_MAT && pt->src[1] == src1 &&
             pt->type == GGML_TYPE_F32 && pt->src[0]->type == src0->type && pt->src[0]->ne[0] == K &&
-            pt->src[0]->ne[1] >= ggml_cuda_gemm_fold_min_rows() && pt->src[0]->ne[1] % 4 == 0 &&
+            pt->src[0]->ne[1] >= gemm_fold_min_rows_for(pt->src[0], src1) && pt->src[0]->ne[1] % 4 == 0 &&
             pt->src[0]->ne[1] + M <= INT_MAX && pt->ne[1] == N && pt->op_params[0] == dst->op_params[0] &&
             ggml_cuda_gemm_fold_eligible(ctx, pt->src[0], src1, pt) && ggml_is_contiguous(pt->src[0]) &&
-            ggml_is_contiguous(pt) && pt->src[0]->ne[2] == 1 && pt->src[0]->ne[3] == 1) {
+            ggml_is_contiguous(pt) && pt->src[0]->ne[2] == 1 && pt->src[0]->ne[3] == 1 &&
+            // the graph loop skips a paired partner, so its weight scale (applied after each MUL_MAT) would be lost
+            ggml_get_src_scale(pt, 0) == nullptr) {
         const int64_t M2 = pt->src[0]->ne[1];
         const half * W2 = (const half *) pt->src[0]->data;
         ggml_cuda_pool_alloc<half> w2_alloc(ctx.pool());

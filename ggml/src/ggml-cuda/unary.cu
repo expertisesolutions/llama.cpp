@@ -1,3 +1,10 @@
+#include "common-arch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "unary.cuh"
 #include <limits>
 #include "convert.cuh"
@@ -25,6 +32,9 @@ static __device__ __forceinline__ float op_gelu(float x) {
 static __device__ __forceinline__ float op_gelu_erf(float x) {
     const float SQRT_2_INV = 0.70710678118654752440084436210484f;
 
+    if (x < -5.5f) {
+        return 0.5f*x*erfcf(-x*SQRT_2_INV);
+    }
     return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
 }
 
@@ -47,7 +57,7 @@ static __device__ __forceinline__ float op_relu(float x) {
 }
 
 static __device__ __forceinline__ float op_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return ggml_cuda_op_sigmoid_single(x);
 }
 
 static __device__ __forceinline__ float op_hardsigmoid(float x) {
@@ -92,7 +102,7 @@ static __device__ __forceinline__ float op_expm1(float x) {
 }
 
 static __device__ __forceinline__ float op_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return ggml_cuda_op_softplus_single(x);
 }
 
 static __device__ __forceinline__ float op_elu(float x) {
@@ -823,6 +833,32 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+/* p100-series: fused SCALE -> SILU (qwen4exp's hyper-connection: silu(down(x) / hc)), the scale kernel's and the silu kernel's
+   operations in turn, so the result is bit-identical. */
+static __global__ void scale_silu_f32(const float * x, float * dst, const float scale, const float bias, const int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const float t = scale == 0.0f ? bias : scale * x[i] + bias;
+    dst[i] = op_silu(t);
+}
+
+bool ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * sc, ggml_tensor * silu) {
+    const ggml_tensor * x = sc->src[0];
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || x->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+            silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(silu) ||
+            ggml_nelements(x) > INT_MAX) {
+        return false;
+    }
+    float scale, bias;
+    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
+    const int n = (int) ggml_nelements(x);
+    scale_silu_f32<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const float *) x->data, (float *) silu->data, scale, bias, n);
+    return true;
 }
 
 /* fused ADD (row bias) -> SOFTPLUS -> MUL (row scale): the delta net's gate, softplus(alpha + dt) * a.

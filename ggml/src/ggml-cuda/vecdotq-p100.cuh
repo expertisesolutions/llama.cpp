@@ -5,6 +5,13 @@
 // sm_60 alone (GGML_CUDA_MMVQ_PASCAL); see get_vec_dot_q_cuda / get_vdr_mmvq in mmvq.cu.
 // The q6_K and q3_K tunings that predate this file live in vecdotq.cuh itself.
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "vecdotq.cuh"
 
 // ---------------------------------------------------------------------------------------------

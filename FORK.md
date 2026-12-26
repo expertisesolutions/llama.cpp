@@ -67,6 +67,28 @@ llama.cpp moves fast. The files we change most are `tools/server/server-context.
 
 ## Where we are now
 
+On 2026-12-26 `expertise-main` took the line built for Muse Glimmer 1.5 with DFlash on 2x P100 under `--split-mode tensor`. The merge commit
+`0418221b2` has the parents `cd31a80d0` (the previous `expertise-main`) and `57a687620`, and the tree of `57a687620`. The history of `expertise-main` is
+kept (no force push). The line, in order:
+
+- `rebase/kmic-4990369-20261224` (`20d9e3df9`): our patches re-applied on Kmic-68 `p100-optimizations` `4990369e6` (Kmic merged upstream `59b716523`),
+  plus the fixes made inside our merge `6d492d245` that Kmic lacked (`e92bac6c3`) and RPC protocol 11.0.2.
+- `3f0af8275`: merge of upstream `237d04487`. In `ggml-cuda.cu`, `fusion.cu`, `mmvq.cu`, `norm.cu`, `gated_delta_net.cu`, `fattn.cu` and
+  `fattn-tile.cuh` Kmic's Pascal paths were kept and upstream's API re-applied, so some upstream CUDA features and fixes in those files are not in
+  this tree (among them BF16 `MUL_MAT` results: `MUL_MAT` q4_K with bf16 src1 and dst writes past dst in `test-backend-ops`).
+- `f9039cf78`: merge of ggml-org/llama.cpp PR #35579 (meta: cross-device `TOP_K` and `GET_ROWS`), so DFlash and DFlash2 drafts run under
+  `--split-mode tensor`. Kmic's threaded dispatch (`GGML_META_THREADS=1`) handles the new syncs.
+- `5f1abd108`: quantized K/V caches go to the F16 tile instances (a q4_0 K/V cache aborted after the upstream merge).
+- `57a687620`: q4_K fp16 matvec with 8 rows per warp on large matrices (`GGML_CUDA_MMVQ_F16_Q4K_WIDE=0` turns it off).
+
+Not included: `exp/dflash-tp-gather-20261225` (meta events, `ALL_GATHER` selector, DFlash step timing): no measured gain.
+
+Until the production checks are done this commit is not pushed and no production image is built from it: Swift-Qwen4 on the P100 decode ports
+with the kv-router, the 3090, XTX and dual CUDA+HIP images (HIP was not compiled), and slot save and restore across images. The RPC protocol is
+12.0.2 and the op numbering changed (`GGML_OP_KV_DEQ_ROWS` moved): do not mix RPC peers or persisted op ids with builds of `cd31a80d0` or older.
+
+### 2026-10-31: the Kmic rebase
+
 On 2026-10-31 we rebased `expertise-main` on Kmic. The new base is the Kmic-68 branch `p100-optimizations`, commit `7461904d` (upstream `d327bf1f0`, b11869, 2026-10-24). Our patches are cherry-picked on top of it.
 
 - The old line of `expertise-main` is archived. It is the branch and the tag `expertise-main-pre-kmic-20261031` (commit `5ce6ae08b`).

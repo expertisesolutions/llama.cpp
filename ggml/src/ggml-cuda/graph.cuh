@@ -2,7 +2,13 @@
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -52,14 +58,8 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
-    // Generation of ggml_backend_cuda_context::mmvq_q8_1_ptr this graph was captured
-    // against. The q8_1 activation cache is a raw grow-only cudaMalloc whose pointer is
-    // baked into captured kernel parameters, and ggml_cuda_graph_update_required() compares
-    // only ggml node properties -- it cannot see an internal buffer move. Without this a
-    // graph captured before a realloc would replay against a freed pointer: silent garbage,
-    // not a crash. Not reachable in the documented configuration, because the first prefill
-    // drives the buffer to its global maximum before the steady-state decode graph is
-    // captured, but nothing enforced that ordering.
+    // generation of ggml_backend_cuda_context::mmvq_q8_1_ptr this graph was captured against (p100: the q8_1
+    // activation cache is a grow-only cudaMalloc whose pointer is baked into captured kernels; see ggml-cuda.cu)
     int mmvq_q8_1_epoch = -1;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
@@ -68,6 +68,7 @@ struct ggml_cuda_graph {
         void *   node_src_data_ptrs[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        void *   extra_data;
     };
     std::vector<node_properties> node_props;
 

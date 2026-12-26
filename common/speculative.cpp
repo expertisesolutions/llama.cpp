@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -332,6 +333,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                             "the draft receives zero rows for them and drafts after multimodal input will be poor\n",
                             n_embd, zeros.size());
                     zeros_warned = true;
+                }
+                if (same_width && t.source) {
+                    batch.add_embd(*t.source, t.source_row, n_embd, t.pos.data(), t.seq_id, output);
+                    continue;
                 }
                 const llama_embd embd = same_width ? t.embd : llama_embd{ zeros.data(), 1, zeros.size() };
                 batch.add_embd(embd, t.pos.data(), t.seq_id, output);
@@ -1014,6 +1019,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // when positive, use SWA Bounded Replay
+    // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
+    int32_t swa_bound = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1081,6 +1090,16 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
+        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+
+        {
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            if (is_swa_bounded) {
+                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            }
+        }
+
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1121,6 +1140,20 @@ protected:
         // turn on extraction of the target layers' input embeddings
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+        }
+
+        // the hidden state the draft was trained on: the layer input (default) or the attention input
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+                std::strcmp(tap, "layer_input") != 0) {
+                if (std::strcmp(tap, "attn_input") != 0) {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                }
+            }
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1230,7 +1263,23 @@ public:
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            int32_t start_offset = 0;
+            if (swa_bound > 0) {
+                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                start_offset = n_rows;
+                while (start_offset > 0 &&
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                    --start_offset;
+                }
+                if (start_offset > 0) {
+                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p_last >= 0 && p_first != p_last + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
@@ -1431,9 +1480,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
+        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1505,7 +1555,7 @@ public:
             }
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1527,7 +1577,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1594,6 +1644,17 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }
@@ -1926,6 +1987,75 @@ public:
     }
 };
 
+// LLAMA_SPEC_STOP_ISO=<theta> (default off; start-qwen.sh sets 0.125): the MTP draft stops when the estimated
+// survival of the drafted prefix through this step, prod_{i<d} iso_q(q_i) * iso_p1(p1_d), falls below theta, instead
+// of the p-min test. q_i is the draft's probability of the token it drafted at step i, p1_d the top-1 probability of
+// step d's distribution; the two maps are isotonic fits of the target's p/q acceptance (min(1, p/q)) on traced verify
+// cycles (Qwen3.8-27B UD-Q6_K, sampled drafts at T 1.0; fit and measurements: branch mtp-adaptive-research,
+// p100-docs/mtp-research). The decision for step d uses only step d's distribution and the tokens already drafted,
+// never the token drawn at step d, so the speculative-sampling rule (per-token or block) keeps the output
+// distribution exact. The depth-based p_cum guard still applies.
+static const float spec_stop_iso = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO");
+    return s ? (float) atof(s) : 0.0f;
+}();
+// LLAMA_SPEC_STOP_ISO_TEMP=<lo>,<hi> (default 0.001,1e9: any positive temperature): the target temperatures these
+// tables apply to; the thinking tables below take their own window first, and requests outside both (greedy, T <= 0)
+// keep the p-min test. The tables were fit at the thinking-off sampling (target T 0.7, top-p 0.8, presence 1.5),
+// where the rule measured +4.7% (chat) and +4.8% (long context, 32k-200k). At the thinking sampling (T 1.0, top-p
+// 0.95) they stop too early (measured -0.8% / +1.9%, budget / block verify), hence the thinking tables. Tables
+// recomputed offline for 480 target settings (T 0.3-1.2, top-p, top-k, min-p, presence) came within ~0.1% of these
+// two sets everywhere (/work/bench/mtp3/CF_ANALYSIS.md), so they also serve the temperatures between and beyond.
+static const std::pair<float, float> spec_stop_iso_temp = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_TEMP");
+    float lo = 0.001f, hi = 1e9f;
+    if (s) {
+        sscanf(s, "%f,%f", &lo, &hi);
+    }
+    return std::make_pair(lo, hi);
+}();
+static const float spec_iso_x [24] = { 0.000f, 0.020f, 0.050f, 0.100f, 0.150f, 0.200f, 0.250f, 0.300f, 0.350f, 0.400f, 0.450f, 0.500f,
+                                       0.550f, 0.600f, 0.650f, 0.700f, 0.750f, 0.800f, 0.850f, 0.900f, 0.950f, 0.980f, 0.995f, 1.000f };
+static const float spec_iso_q [24] = { 0.000f, 0.115f, 0.147f, 0.231f, 0.250f, 0.267f, 0.299f, 0.299f, 0.299f, 0.321f, 0.350f, 0.389f,
+                                       0.402f, 0.419f, 0.419f, 0.419f, 0.437f, 0.503f, 0.530f, 0.570f, 0.603f, 0.734f, 0.821f, 0.994f };
+static const float spec_iso_p1[24] = { 0.000f, 0.000f, 0.000f, 0.000f, 0.100f, 0.156f, 0.156f, 0.200f, 0.200f, 0.209f, 0.248f, 0.325f,
+                                       0.328f, 0.369f, 0.369f, 0.369f, 0.399f, 0.431f, 0.502f, 0.522f, 0.573f, 0.708f, 0.812f, 0.994f };
+
+// piecewise-linear between the table's points
+static float spec_iso_lookup(const float * tab, const float x) {
+    if (x <= spec_iso_x[0]) {
+        return tab[0];
+    }
+    for (int j = 1; j < 24; ++j) {
+        if (x <= spec_iso_x[j]) {
+            const float t = (x - spec_iso_x[j - 1]) / (spec_iso_x[j] - spec_iso_x[j - 1]);
+            return tab[j - 1] + t*(tab[j] - tab[j - 1]);
+        }
+    }
+    return tab[23];
+}
+
+// LLAMA_SPEC_STOP_ISO_THINK=<theta> (default off) with LLAMA_SPEC_STOP_ISO_THINK_TEMP=<lo>,<hi> (default 0.95,1.05):
+// the same rule with tables fit on thinking-on cycles (target T 1.0, top-p 0.95, a 2,048-token reasoning budget;
+// the dev split of ~36,000 traced cycles), for requests at those target temperatures. Simulated on held-out
+// prompts: +3.4% at 0.15.
+static const float spec_stop_iso_think = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_THINK");
+    return s ? (float) atof(s) : 0.0f;
+}();
+static const std::pair<float, float> spec_stop_iso_think_temp = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_THINK_TEMP");
+    float lo = 0.95f, hi = 1.05f;
+    if (s) {
+        sscanf(s, "%f,%f", &lo, &hi);
+    }
+    return std::make_pair(lo, hi);
+}();
+static const float spec_iso_q_think [24] = { 0.000f, 0.251f, 0.330f, 0.376f, 0.381f, 0.429f, 0.434f, 0.434f, 0.458f, 0.458f, 0.458f, 0.458f,
+                                             0.506f, 0.506f, 0.524f, 0.543f, 0.555f, 0.566f, 0.605f, 0.633f, 0.663f, 0.765f, 0.849f, 0.991f };
+static const float spec_iso_p1_think[24] = { 0.124f, 0.124f, 0.124f, 0.124f, 0.240f, 0.274f, 0.290f, 0.348f, 0.377f, 0.377f, 0.407f, 0.438f,
+                                             0.461f, 0.461f, 0.486f, 0.500f, 0.520f, 0.540f, 0.572f, 0.602f, 0.645f, 0.751f, 0.844f, 0.991f };
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -1973,6 +2103,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<llama_pos>          verify_pos0;
     std::vector<float>              zero_h;
     int64_t                         n_h_miss = 0;
+
+    // LLAMA_MTP_MERGE_CATCHUP (default 0 since 11-22: on, the drafts differ from the separate pass's -- 27B qwen-server acceptance
+    // 0.392 -> 0.307, 44.3 -> 36.9 t/s; off is byte-identical to the release build; OPTLOG 354): a verify-sized catch-up (the rows process() would decode into the draft cache) is kept
+    // here instead and decoded by draft() in the same batch as its first draft row, one draft-context pass a round instead of two.
+    // accept() drops the rejected rows; anything left is decoded before the next process() (rows a later batch starts at or
+    // before are dropped: the cache was cut there). The rows and their KV are the same as the separate pass's.
+    struct deferred_row {
+        llama_token  id;
+        llama_pos    pos;
+        llama_seq_id seq_id;
+        std::vector<float> h;
+    };
+    std::vector<deferred_row> deferred;
+    bool merge_catchup = [] { const char * e = getenv("LLAMA_MTP_MERGE_CATCHUP"); return e && atoi(e) != 0; }();
+
+    // decode the deferred rows on their own (no draft follows them)
+    bool flush_deferred(const common_batch * next) {
+        if (deferred.empty()) {
+            return true;
+        }
+        batch.clear();
+        for (const auto & r : deferred) {
+            bool stale = false;
+            if (next) {
+                for (int k = 0; k < next->size(); ++k) {
+                    if (next->tokens[k].seq_id == r.seq_id && next->tokens[k].pos[0] <= r.pos) {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if (stale) {
+                continue;
+            }
+            const int32_t idx = batch.add(r.id, r.pos, r.seq_id, false);
+            batch.set_embd_state(idx, { r.h.data(), 1, (size_t) n_embd });
+        }
+        int32_t rc = 0;
+        if (batch.size() > 0) {
+            rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
+        batch.clear();
+        deferred.clear();
+        if (rc != 0) {
+            SPC_ERR("llama_process(ctx_dft) deferred catch-up failed rc=%d\n", (int) rc);
+            return false;
+        }
+        return true;
+    }
 
     const float * h_at(llama_seq_id seq_id, llama_pos pos) {
         if (pos >= 0) {
@@ -2034,6 +2213,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return s ? (float) atof(s) : -1.0f;
     }();
     std::vector<float> p_cum;
+    std::vector<float> s_iso; // LLAMA_SPEC_STOP_ISO: estimated survival of the drafted prefix
 
     float p_cum_min(const llama_pos pos) const {
         if (p_cum_env >= 0.0f) {
@@ -2065,7 +2245,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::vector<float> p;
     };
     std::vector<spec_log_rec> spec_log_recs;
-
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2081,8 +2260,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
@@ -2158,7 +2337,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_row0.assign(n_seq, -1);
 
         // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
+        // p100: our position-tracked host rows (pending/prev/verify_pos0) are the default; upstream's
+        // device rows only with LLAMA_MTP_DEV_ROWS=1 (not yet reconciled with the position lookup)
+        if (!is_mem_shared && !chain_heads && getenv("LLAMA_MTP_DEV_ROWS") != nullptr) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2241,8 +2422,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        if (!flush_deferred(&batch_in)) {
+            return false;
+        }
+
+        bool defer = merge_catchup && !is_mem_shared && !chain_heads && n_tokens <= params.n_max + 1;
+        for (int k = 0; k < n_tokens && defer; ++k) {
+            defer = batch_in.tokens[k].id != LLAMA_TOKEN_NULL;
+        }
+        if (defer) {
+            const float * h_tgt0 = llama_get_embeddings_nextn(ctx_tgt);
+            for (int k = 0; k < n_tokens; ++k) {
+                const auto & t = batch_in.tokens[k];
+                const float * h_row = k == i_batch_beg[t.seq_id] ? h_at(t.seq_id, t.pos[0] - 1) : h_tgt0 + (size_t) (k - 1) * n_embd;
+                deferred.push_back({ t.id, t.pos[0], t.seq_id, std::vector<float>(h_row, h_row + n_embd) });
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        if (!is_mem_shared && !defer) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2270,9 +2468,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_seq_id seq_id = t.seq_id;
 
                 // vision tokens carry an embedding instead of an id
-                const int32_t idx = t.id != LLAMA_TOKEN_NULL
-                    ? batch.add(t.id, t.pos[0], seq_id, false)
-                    : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
+                int32_t idx;
+                if (t.id != LLAMA_TOKEN_NULL) {
+                    idx = batch.add(t.id, t.pos[0], seq_id, false);
+                } else if (t.source) {
+                    idx = batch.add_embd(*t.source, t.source_row, t.embd.n_embd, t.pos.data(), seq_id, false);
+                } else {
+                    idx = batch.add_embd(t.embd, t.pos.data(), seq_id, false);
+                }
 
                 if (dev_rows) {
                     batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
@@ -2377,6 +2580,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         batch.clear();
 
+        // the deferred catch-up rows go first (no output): those before the draft position of a drafting sequence, all of the
+        // others' (accept() already dropped the rejected ones)
+        std::vector<deferred_row> rows;
+        rows.swap(deferred);
+        for (const auto & r : rows) {
+            if (r.seq_id >= 0 && r.seq_id < (llama_seq_id) n_seq && dparams[r.seq_id].drafting && r.pos >= dparams[r.seq_id].pos0) {
+                continue;
+            }
+            const int32_t idx = batch.add(r.id, r.pos, r.seq_id, false);
+            batch.set_embd_state(idx, { r.h.data(), 1, (size_t) n_embd });
+        }
+
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
@@ -2402,6 +2617,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             dp.dists.clear();
             p_cum.resize(n_seq);
             p_cum[seq_id] = 1.0f;
+            s_iso.resize(n_seq);
+            s_iso[seq_id] = 1.0f;
 
             if (spec_log) {
                 spec_log_recs.resize(n_seq);
@@ -2425,6 +2642,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (chain_heads) {
                 chain_h[seq_id].assign(h_last, h_last + n_embd);
             }
+        }
+
+        if (n_drafting == 0 && batch.size() > 0) {
+            // only deferred catch-up rows: decode them now
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                SPC_ERR("%s", "llama_process(ctx_dft) deferred catch-up failed\n");
+            }
+            batch.clear();
         }
 
         int i = 0;
@@ -2490,7 +2715,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 const float pc_next = p_cum[seq_id]*cur_p->data[0].p;
-                const bool  stop    = cur_p->data[0].p < params.p_min || pc_next < p_cum_min(dparams.at(seq_id).pos0);
+                // the request's target temperature picks the tables: the thinking window first, then the chat tables
+                // (their range, or an unknown temperature), else none (p-min)
+                const float t_tgt     = dparams.at(seq_id).target_temp;
+                const bool  iso_think = spec_stop_iso_think > 0.0f &&
+                                        t_tgt >= spec_stop_iso_think_temp.first && t_tgt <= spec_stop_iso_think_temp.second;
+                const bool  iso_chat  = !iso_think && spec_stop_iso > 0.0f &&
+                                        (t_tgt < 0.0f || (t_tgt >= spec_stop_iso_temp.first && t_tgt <= spec_stop_iso_temp.second));
+                const bool  iso_on    = iso_chat || iso_think;
+                const float iso_theta = iso_chat ? spec_stop_iso : spec_stop_iso_think;
+                const float * iso_tq  = iso_chat ? spec_iso_q  : spec_iso_q_think;
+                const float * iso_tp  = iso_chat ? spec_iso_p1 : spec_iso_p1_think;
+                const bool  stop    = (iso_on ? s_iso[seq_id]*spec_iso_lookup(iso_tp, cur_p->data[0].p) < iso_theta
+                                              : cur_p->data[0].p < params.p_min) ||
+                                      pc_next < p_cum_min(dparams.at(seq_id).pos0);
                 if (stop) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2501,6 +2739,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto & dp = dparams.at(seq_id);
 
+                float q_id = cur_p->data[0].p; // the draft's probability of the token it drafts
                 if (sample_temp > 0.0f) {
                     // cur_p is sorted by p, i.e. by logit
                     std::vector<llama_token_data> q(cur_p->data, cur_p->data + cur_p->size);
@@ -2539,7 +2778,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         }
                     }
                     id = q[k].id;
+                    q_id = q[k].p;
                     dp.dists.push_back(std::move(q));
+                }
+
+                if (iso_on) {
+                    s_iso[seq_id] *= spec_iso_lookup(iso_tq, q_id);
                 }
 
                 common_sampler_accept(smpl, id, true);
@@ -2662,10 +2906,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
-        } else {
-            const size_t row_bytes = (size_t) n_embd * sizeof(float);
-            std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+            pending_pos[seq_id] = verify_pos0[seq_id] + i_h;
+            return;
         }
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (!deferred.empty()) {
+            // verify rows past the accepted ones are rejected drafts: they never reach the draft cache
+            const llama_pos keep_end = verify_pos0[seq_id] + i_h;
+            deferred.erase(std::remove_if(deferred.begin(), deferred.end(),
+                [&](const deferred_row & r) { return r.seq_id == seq_id && r.pos > keep_end; }), deferred.end());
+        }
+        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
         pending_pos[seq_id] = verify_pos0[seq_id] + i_h;
 
         if (spec_log && seq_id < (llama_seq_id) spec_log_recs.size() && spec_log_recs[seq_id].t_end > 0) {
@@ -3400,6 +3651,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+        // the mapped K/V file is for the target model (and its MTP head)
+        result.kv_offload_dir.clear();
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)
@@ -3431,6 +3684,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types

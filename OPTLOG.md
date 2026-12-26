@@ -9342,3 +9342,896 @@ pp512/pp2048 tied. Gate (cold cards, 32/30 C): tg256 33.46 +- 0.15 (pre-merge 33
 full op suite 19576/19576 on both GPUs (was 16658 before the merge).
 Slot files: LLAMA_STATE_SEQ_VERSION 3 -> 4 upstream, so earlier slot files (the depth-bench snapshots)
 no longer load and must be re-saved.
+
+## 291 — MoE expert cache ported from wispoffates' p100-series (branch p100-moe, 2026-10-31): kept
+
+Full write-up: p100-docs/MOE.md. Ported: LRU expert cache (ggml LRU ops, ggml-cuda/moe-lru.cu, src/llama-moe-lru.*), Pascal
+tile GEMM for assembled experts, copy-engine fills, tail assembly, prefetch, top-k tie fix, threaded 2-GPU meta dispatch +
+per-device P2P AllReduce (ar-rank.cu), host-weight offload, config finder (p100-handoff/moe-autoconfig). Not ported: his
+fp16 single-token matvecs (mmvq-gp100/h1: ~2 t/s Flash-Next decode, KLD 0.028 vs this fork; output-changing), 16-bit
+AllReduce wire (kept as GGML_CUDA_AR_WIRE=2, default off), QSA gather.
+
+| Flash-Next UD-IQ4_XS @262k, 2x P100 | this fork | his tree |
+|---|---|---|
+| decode, 145 slots | 26.9 (24.0 single-threaded) | 27.3 |
+| prefill, 100 slots, -ub 3072 | 501.3 (fp32 AllReduce) | 500.8 (fp16 wire) |
+
+Fixes on the way: compact I32 prefill mask off for models with a sparse-attention indexer (ggml_fill assert at startup);
+in-kernel AllReduce up to 32 MiB by default (else the peer-copy path's receive buffers overflowed -ub 3072).
+Port uses ~350 MiB/card more than his tree in Flash-Next prefill (gemm-fold stages fp16 weights in the pool; his MMQ
+does not) -> recalibrate the finder on this build.
+
+Threaded dispatch on dense models (27B Q5_K_M, ABBA): tg256 34.40 off / 34.30 on, PPL 2.6147 both (identical per chunk),
+pp2048 497.3 off / 462.3 on (it skips the matmul-overlapped prefill exchange and the gemm-fold weight prefetch). At depth:
+pp2048 @32k 354.0 / 313.4, @128k 184.4 / 207.8; tg128 @32k 30.37 / 28.89, @128k 24.85 / 25.72; peak VRAM at 128k
+13823 / 13711 MiB GPU0. VRAM savings vanish at depth -> threaded dispatch is opt-in, and on only with --moe-lru-slots.
+
+## 316 — community round 10-31: PR #17, 4claps' MoE crash, Kane/wisp/Keoian/Phoenix picks (branch review-1031): kept
+
+Reviewed: PR #17 (junkgpulab), 4claps/p100-llamacpp-patch-bench, Frostbite1536/P100, KaneQuah/p100-optimization-q8,
+PhoenixGames105/llama.cpp, Mrinohk/qwen36-p100-patches, Keoian/dual-p100-qwen-3-8-27b, wispoffates/llama.cpp,
+engramsoftware/p100e-engine. Held to this fork's rules: exact or better math, gates on both models.
+
+Kept (one commit each, original authors credited):
+- PR #17: zero the unwritten pad columns of fixed-width verify outputs (mmvq, mmvq-f16 glu/gdn gate, fattn-q4p) and
+  scale-by-0 writes the bias. Padded verify is ON by default at -np 1, so the production MTP server had this latent bug.
+- 4claps' crash (Qwen3.6-35B-A3B tg @ depth, every Kmic arm): the GDN state-gather skip read its index after the
+  allocator had freed it (last recurrent layer). Fixed by skipping only while the index stays live. Repro from d1024.
+- Kane: repeated expert ids in MUL_MAT_ID (correctness); MMQ MoE tile by tokens per expert on sm_60; IQ2/IQ3 PRMT sign
+  flips + shared-memory grids (bit exact; his rows-per-block change not taken, ours already tuned).
+- Kane + Keoian (found independently): fattn-gemm drops a cublasSetStream that reset ggml's cuBLAS workspace.
+- wisp: top-k MoE router stages its outputs instead of falling back on overlap (placement-independent results).
+- Keoian: MTP draft stop rule (LLAMA_SPEC_STOP_ISO / _THINK, opt-in, distribution-exact).
+- Phoenix: MSVC build fixes (no change on Linux).
+
+Not taken: Keoian's unmasked GEMM attention for vision (rel-L2 vs BF16 0.0186 -> 0.0278: accuracy for speed);
+fp16 matvecs from wisp (h1/split-K/short-K), Mrinohk and p100e; Frostbite's patches (4claps measured MMVH -30..-74%
+decode, the rest no gain); Mrinohk/Kane GDN fusions (this tree already has equivalents); Kane's P2P all-reduce and
+q8_0 paths (not this fork's quants / p100-moe already has wisp's AR) -- candidates for a later round.
+
+Gates (27B Q5_K_M, Q6_K no longer on disk):
+- numerics: PPL(Q) over 8 chunks of ppl-orig -c 4096 = 2.730276 on baseline b5879f333 and on this branch (identical
+  digits); KLD -0.000006 is the stored-logit floor (the baseline against itself reads the same).
+- Flash-Next UD-IQ4_XS (static placement, -c 1024, 4 chunks): PPL(Q) 3.367978 both builds.
+- tg256 ABBA on cold cards, baseline vs branch (before the gather fix): 34.37 vs 34.39 t/s.
+- ops: MUL_MAT_ID 931/931, SCALE 7/7, TOPK_MOE 576/576, FLASH_ATTN_EXT 4180/4180, MUL_MAT (iq, k-quants) 1004/1004.
+- MTP server (Q5_K_M, -c 32768, model-card sampling, thinking off, 8 prompts x 256, ABC/CBA): mean 60.4 base,
+  61.2 branch, 60.6 branch + stop rule (acceptance 0.56 / 0.57 / 0.65) -- all inside temp-1.0 noise; the stop rule
+  shows no gain on this setup and stays off by default.
+- Qwen3.6-35B-A3B UD-Q2_K_XL 1 card: pp512/tg128 at d0/1024/16384 all run (was: illegal address from d1024).
+
+## 317 — fp16 matvec with fp32 folds at one column (single-token decode, MTP draft step) for q5_K and q6_K: kept
+
+The integer path rounds activations to 8 bits (q8_1); the fp16 kernels (mmvq-f16.cu: fp16 products, short HFMA2
+chains folded into fp32) round them to 11. Round 282 had kept 1 column on the integer path for speed; in-model it is
+now faster too. q5_K takes the fp16 path from 1 column; q6_K from GGML_CUDA_MMVQ_F16_Q6_MIN (default 1, 2 = old).
+
+27B Q5_K_M, decode path (-ub 1, -c 512 x 8 chunks of ppl-orig), KLD against an all-fp32 run (GGML_CUDA_NO_MMQ=1
+GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 GGML_CUDA_FA_GEMM_PREC=32, -ub 512):
+| decode matvec at 1 column | KLD vs fp32 | same top | RMS dp |
+|---|---|---|---|
+| integer q8_1 (before) | 0.00300 | 97.79 % | 1.64 % |
+| q5_K fp16 only | 0.00178 | 98.28 % | 1.31 % |
+| q5_K + q6_K fp16 (kept) | 0.00101 | 98.87 % | 1.10 % |
+| prefill path, for scale | 0.00107 | 98.19 % | 1.14 % |
+
+Speed tg256: cold ABBA 35.27 -> 35.53 t/s; hot cards (73 C, 3-arm rotation) 29.4 -> 31.4. MTP server (model-card
+sampling, 8 prompts x 256): mean 61.9 -> 64.0, acceptance 0.56 -> 0.59 (one round each, inside noise).
+Prefill unchanged: PPL(Q) 2.730276 (8 x 4096) as before. MUL_MAT 2784/2784.
+
+Correction (11-01, release gate on 27B Q6_K, all q6_K): q6_K at 1 column on the fp16 path is slower there, tg128 29.82
+(integer) vs 28.57 (fp16), ABBA x2; kernel-level the two are even. Default back to integer for q6_K at 1 column
+(GGML_CUDA_MMVQ_F16_Q6_MIN=2; =1 opts in for accuracy). q5_K keeps fp16 at 1 column: Q5_K_M decode KLD vs fp32
+0.00300 -> 0.00178, tg256 hot 29.4 -> 31.5.
+
+## 318 — QSA gather attention (Strata's design): each query attends only its selected cells, gathered from the cache (Flash-Next, branch p100-moe): kept
+
+Step 1 of the Strata port (see the 11-01 head-to-head below). Before, every QSA layer ran dense FA over the whole cache
+under a top-k mask; now the selection (top 512 pools of 4 cells + the 3-cell tail, padded to 2304) is gathered per
+query with a new ggml_get_rows_raw (quantized rows copied as stored, so q4_0 K/V reach FA unchanged) and FA runs one
+stream per query over 2304 cells. Prefill goes in query chunks of LLAMA_QSA_GCHUNK (default 128). On whenever the cache
+is longer than the selection; LLAMA_QSA_GATHER=0 restores the masked path. The tail is now written oldest first
+(LLAMA_QSA_TAIL_ASC=0 = old order), which only moves rounding.
+
+Correctness. KLD vs the masked path read 0.017 (2 cards), 0.019 (1 card), 0.021 (CPU only), which looked like a bug and
+took most of the day. It is this model's noise floor: dense attention with only the FA kernel swapped
+(GGML_CUDA_FA_TILE_Q4_0=0, same math) reads 0.0257 +- 0.0027 vs dense; the gather reads 0.0292 +- 0.0035 vs dense
+(1K, -ub 1, one card). Top-10-of-512 routing turns 1e-5 rounding into other experts. Tensor dumps (fn-dump.sh): the
+gathered cells are exactly 0..p once each (index sums p(p+1)/2; LLAMA_QSA_CHECK=1 host coverage check clean), outputs
+bit-identical wherever the summation order matches. The masked path vs dense: KLD 0.000000 (LLAMA_QSA_DENSE=1 is the
+new dense reference switch). GET_ROWS 3/3 backends.
+
+Speed, 131072-token prompt + 1024 generated, model-card sampling, -ub 3072, prefetch, tail, CE (strata-shape.py):
+| | slots | prefill t/s | decode t/s | total s | peak GPU0 / GPU1 MiB (per card) |
+|---|---|---|---|---|---|
+| masked (before) | 105 | 241.2 | 15.66 | 609 | 14975 / 14315 |
+| gather (kept) | 100 | 261.4 | 16.86 | 562 | 14977 / 14319 |
+| Strata 0.1.41, other machine (DDR3) | - | 606.1 | 27.4 | 254 | - |
+At 105 slots the gather build needs 15187 MiB on GPU0, over the VRAM budget: its reserved compute buffer is ~160 MiB larger.
+Open: trim that buffer; the expert path (decode 22 t/s already at 7K) and the prefill expert stream are the big gaps
+(steps 2 and 4). Found on the way: the expert cache hangs on one card (-sm none, main thread spins, GPU idle).
+
+## 319 — decode at short context: CUDA graphs for MoE subgraphs (fix kept, no gain), graph-replayable copy-engine fills (dropped)
+
+Profiled one decode token under nsys (105 slots, -ub 256, CE fills): 46.7 ms/token, GPU busy 32 ms per card (dense Q8_0
+matvecs ~10 ms, experts ~5 ms, ~3000 small kernels), ~10 ms in ~38 fill waits, ~4.5 ms launch gaps. Most of that "idle" is
+nsys: without it the same config decodes at ~26 t/s (38.5 ms/token).
+- GGML_CUDA_GRAPHS_PRE_VOLTA=3 judged MUL_MAT_ID by src1->ne[1] (the expert dim), so every MoE subgraph ran eagerly; tokens
+  are dim 2. Fixed (kept). With kernel fills (LRU_DMA=0) decode is then fully graphed but GPU-bound on the SM fills: 20.5.
+  With CE fills the LRU subgraphs stay eager, the rest is graphed. ABBA (2 x 128 tokens each, model-card sampling, seed 7):
+  eager 25.43/26.28, 25.25/26.01; graphs 24.99/25.54, 24.98/25.70. Output md5 identical in all 8. No gain: not default.
+- GGML_CUDA_LRU_CE_GRAPH (device job counter, flag waits, persistent worker): works eagerly (23.4 under the old worker
+  timing), deadlocks with graphs: the CE worker's CUDA calls stall while a dispatch thread captures, and a capture lock
+  turns it into a cross-device cycle (dev0 capture waits on dev1's exchange, dev1's GPU on dev0's, dev0's GPU on fills).
+  Not worth it for <= 4.5 ms; dropped.
+Conclusion: short-context decode (~26 t/s) is already near Strata's 128K figure (27.4); the decode gap is depth cost
+(16.9 t/s at 128K = +21 ms/token). Next: profile decode at 128K.
+
+## 320 — prefill: PLE rows read ahead, get_rows small-row / raw-row kernels, parallel remap (Flash-Next 128k: prefill 260 -> 321 t/s)
+
+New fast loop: p100-handoff/moe/probe.sh (stop previous server by PID + wait for VRAM, drop page cache, start, one strata-shape
+run, major-fault count, stop) and 30k probes instead of 128k; profilers: GGML_CUDA_OP_PROFILE_DECODE/_EVERY, LLAMA_DECODE_PROF,
+LLAMA_UBATCH_PROFILE_EVERY, LLAMA_INPUT_PROF, GGML_META_PROF.
+- nsys of a 5-ubatch prefill: GPUs busy 55%; one ~3 s stall per ubatch. Not graph build (150-370 ms), inputs (<130 ms), meta
+  rebuild (~35 ms) or between ubatches (5 ms): the per-layer-embedding table (per_layer_token_embd, IQ4_NL [160, 320M], 28.8 GB,
+  lazily mmapped) is read by a CPU get_rows, 16 hashed rows per token = ~49k random rows per 3072-token ubatch, ~24k major faults,
+  through a FUSE filesystem (~2.7-3.6k faults/s). The rows were madvise(WILLNEED)'d in set_input, right before the read.
+  Now: llama_model::prefetch_batch (qwen4exp) hashes the whole batch's rows at decode start and faults them in from 8 threads
+  (model-owned, joined) while the earlier ubatches compute; needs -b > -ub (server -b 32768). madvise WILLNEED alone: no gain
+  (FUSE reads nothing ahead); MADV_RANDOM: no change (kept, harmless); 16 threads = 8 (FUSE-bound). LLAMA_PLE_PREFETCH=0 off.
+- get_rows: rows of <= 64 elements one thread per element (the block-per-row kernel was ~20 ns/row of block scheduling: the
+  QSA index gathers took ~1.3 ms per call); get_rows_raw one warp per row, 4-byte units (QSA K/V gather 32 -> ~55 GB/s).
+  Raw kernel bit-identical (layer-3 attention dumps 0/216 differ); GET_ROWS 3/3 backends.
+- LRU remap (prefill decide): a full grid instead of one warp for 30k entries (GGML_CUDA_LRU_REMAP_WARP=1 = old).
+| 128k prompt + 512, 100 slots, -ub 3072 | prefill t/s | decode t/s | total s |
+|---|---|---|---|
+| before (OPTLOG 318 build) | 260.5 | 18.50 | 531 |
+| + kernels, remap (-b 3072) | 287.4 | 17.38 | 486 |
+| + PLE read-ahead (-b 32768) | 321.3 | 17.2 | 438 |
+30k probe: 317 -> 393.5 (-b 12288) -> 416.8 (-b 30720). The PLE reads still cap prefill on this disk (~1.12M faults in 408 s at
+128k); keeping the model on a faster (non-FUSE) filesystem would remove most of it.
+Found: prefill is not deterministic run to run (same build, -ub 3072, 2 x 4096: KLD 0.018 vs itself; the remap A/B reads the
+same 0.017 both ways), under investigation.
+Fixed (same day): the nondeterminism was the gather path's unsorted top-k picks (radix select compacts with atomics, so the
+gathered cells came in a run-dependent order). Sorted ascending per query before the gather: KLD vs itself -0.000007 (the
+stored-logit floor), PPL 2.9430 vs the masked path's 2.9432 (-ub 3072, 2 x 4096). The masked path was deterministic already.
+
+## 321 — MTP decode on Flash-Next: slots are the lever; host-miss path fixed; multi-token CPU expert kernels (2026-11-03)
+
+Short prompt, 2 x 128 tokens, model-card sampling (quick-dec.sh). MTP sidecar draft:
+| config | decode t/s | drafts accepted |
+|---|---|---|
+| plain, 105 slots, -ub 256 | ~26 | - |
+| plain, 150 slots, -ub 5 | 27.28 | - |
+| MTP 3 drafts, 70 slots (draft fully on GPU) | 18.47 | 42% |
+| MTP 3, 95 slots, draft on CUDA1 + its experts on CPU (-devd CUDA1 -otd ffn_.*_exps=CPU) | 18.6 | 42% |
+| MTP 2, 95 slots, same | 20.82 | 53% |
+| MTP 2, 150 slots, -ub 5, same | 25.26 | 47% |
+Op profile of a 4-token verify window (70 slots): ~124 ms, of which the expert matvecs incl. fill waits ~47 ms, LRU_FILL ~21,
+LRU_DECIDE ~16 (it waits behind the PCIe-bound fills). A window of k tokens pulls ~k x the misses; at 70 slots ~425 MB per card
+per window. Slots per layer vs misses/token (routing trace): 70: 124, 105: 83.5, 150: 55.6, 190: 41.8, 250: 28.9.
+VRAM per card at 105 slots, -ub 256: expert slots ~5.8 GB, dense 2.84 GB, compute 1.70 GB (1.28 at -ub 8: a reserve of more than
+~5 tokens takes the assembly path, whose full-layer buffers are 850 MB [Q8_0 down] / 450 MB), KV 0.86 + indexer 0.43 GB.
+The draft gguf (4.1 GB) is mostly its own experts; on the tensor split with -otd its experts on CPU assert in the meta backend
+(non-contiguous copy), so the draft runs on CUDA1 alone.
+- Host-computed misses (LLAMA_MOE_LRU_HOST) crashed (illegal address): mmvq read pool[-1] for slot -1. Now skipped, and the
+  MUL_MAT_ID output zeroed while the mode is on (device 1's partial sums for host entries must be 0). Correct again (acceptance
+  45%), but slower here: MTP 2 x HOST=2 15.3 t/s. A Broadwell IQ3_S expert costs the CPU ~0.25 ms vs ~0.1 ms over PCIe.
+- ggml_cpu_vec_dot_multi (AVX2 IQ3_S x q8_K, IQ4_NL x q8_0): one weight row against <= 8 activation rows, decoded once, sums in
+  the single-row order; the host worker groups a window's entries by expert (LLAMA_MOE_LRU_HOST_MULTI=0 = per entry).
+- Debug switches: LLAMA_RESERVE_TOP=N (largest reserved tensors), GGML_CUDA_TRACE_OPS=1 (every op before it runs).
+Next: VRAM for slots without giving up prefill (prefill expert ring instead of full-layer assembly; KV host streaming; balanced
+draft placement), then draft acceptance (Strata's coupled/Gumbel drafting), per-shape verify graphs + p_min.
+
+## 322 — decode kernels: short-row IQ4_NL MoE matvec, QSA pooled keys read in place (Flash-Next)
+
+- Expert down projection under the tensor split is iq4_nl with K = 320 per GPU (10 blocks, 180-byte rows); the general mmvq
+  gives a row a warp and leaves most lanes idle. New k_moe_iq4nl_smallk (mmvq.cu, Pascal, MUL_MAT_ID, K <= 512): a warp stages 32
+  rows of its expert with coalesced loads, one lane per row, value table in shared memory. test-backend-ops (new Flash-Next
+  cases, 150 experts, 10 used, per GPU): n=1 40.2 -> 27.2 us, n=4 145.5 -> 85.4 us; MUL_MAT_ID iq4_nl tests pass. Same integer
+  block sums and scaling as vec_dot_iq4_nl_q8_1, block adds in another order. Decode (150 slots, -ub 5, 2 x 128): 26.92 -> 28.86
+  t/s. GGML_CUDA_MOE_SMALLK=0: the general kernel.
+- The QSA indexer reads the pooled keys in place through pool_cells (src[4] of LIGHTNING_INDEXER, all kernels) instead of a
+  get_rows of every pool per step ([128, n_cells] f32 = 128 MB per QSA layer per token at 262k). Output identical (decode md5
+  equal with and without). LLAMA_QSA_POOLED_INPLACE=0: the gather.
+- Q8_0 small-M geometry (4 warps, 1 row): no gain at short context, changes rounding: opt-in only (GGML_CUDA_Q8_SMALLM=1).
+- Note: GGML_CUDA_OP_PROFILE inflates small kernels (per-op events); rank with nsys kernel times or test-backend-ops perf.
+
+## 323 — 128k prefill: full ubatches at depth (321 -> 382 t/s), PLE scan cache (opt-in)
+
+- LLAMA_UB_KV_BUDGET (ubatch = budget / n_kv) was the main depth slowdown: each ubatch streams ~22.7 GB of experts per card
+  (~2.1 s fixed), so 1024-token ubatches at 128k pay that cost 3x as often. 90 slots, CTX 139264, budget 0 (full 3072 ubatches):
+  128k prefill 321.3 -> 382.4 t/s. 100 slots at that context runs GPU0 to 15.2 GB (over the VRAM budget), hence 90.
+- PLE scan cache (qwen4exp, LLAMA_PLE_SCAN_MIN=N tokens, default 0 = off): a thread preads the 28.8 GB PLE table sequentially
+  (8 MB chunks, fadvise DONTNEED) into a row cache, ple_row() falls back to the mmap; LLAMA_PLE_HOST=1 feeds the PLE rows as an
+  f32 input from set_input. With the shrunken ubatch it cut faults (1.17M -> 82K) but ran slower (288.6); full-ubatch run pending.
+- Opt-in, no gain: GGML_CUDA_PASCAL_FUSE_MMID (MUL_MAT_ID + GLU fusion on Pascal). LLAMA_RESERVE_TOP prints before the reserve.
+- test-backend-ops perf cases: Flash-Next lightning indexer (kv 32768) and TOP_K (32768 -> 512).
+
+## 324 — tile MUL_MAT_ID: activations prepped once per token, fetched a step ahead (prefill gate/up -13%)
+
+- PLE scan cache with full ubatches (90 slots, CTX 139264, budget 0, LLAMA_PLE_HOST=1 LLAMA_PLE_SCAN_MIN=8192): 128k prefill
+  382.4 -> 400.1 t/s, major faults 1.17M -> 65K. Now the probe.sh default (still opt-in in the code).
+- tile_mm (MoE prefill GEMM, Flash-Next 512 experts, 3072 tokens, per GPU): nsys split for iq3_s gate: GEMM 10.9 ms, activation
+  prep 1.47 ms (each token converted once per slot, 10x), ids helper 0.5 ms. Gate/up share one activation row (nch == 1): prep
+  each token once and give the GEMM the row through ids_src1 (row offsets resolved once per block; looking them up per fetch cost
+  +15%). The next step's activations and window scales load into registers during the current step. test-backend-ops perf
+  (A/B against the previous library, same session): iq3_s 320x2560 b=1 12992 -> 11320 us, iq4_nl 2560x320 11987 -> 11835 us.
+  Same arithmetic (identical prescale and sums). GGML_CUDA_TMM_XTOKEN=0: per-slot prep.
+- With decode stubbed the kernel reaches only ~5 TFLOPS (of ~18 fp16): the loop structure, not the IQ3_S decode (~20%), limits.
+
+## 325 — decode: short-row q8_0 matvec (hyper-connection up, Q8_0 expert down); prefill notes
+
+- nsys decode (150 slots, -ub 5, short prompt): ~3260 kernels per token per GPU, GPU busy ~70% under nsys; mul_mat_vec_q 13.2
+  ms/token. Short-K q8_0 matvecs ran at ~105-125 GB/s: hc_gate (q8_0 320 -> 10240, replicated) 2.7 ms/token, the Q8_0 expert down
+  (K = 320 per GPU) 0.38 ms/token.
+- k_q8_0_smallk (mmvq.cu, Pascal, K <= 320, plain or MUL_MAT_ID, <= 8 columns): a warp stages 32 rows, one lane per row, same
+  integer block sums and scaling as vec_dot_q8_0_q8_1 (float adds in another order). test-backend-ops: q8_0 10240x320 n=1
+  22.1 -> 12.2 us; MUL_MAT_ID q8_0 150 experts 2560x320 n=1 70.8 -> 36.0 us. At K = 640 only 2 warps fit and it lost (7.8 ->
+  10.2 us), hence K <= 320. Decode (150 slots, -ub 5, 262k ctx, 2 x 128): 26.38 -> 27.27 t/s. GGML_CUDA_Q8_SMALLK=0: general.
+  New eval cases (q8_0 MUL_MAT 10240x320, 2560x640, 100x64; MUL_MAT_ID 150x10 2560x320; n = 1, 3, 8) pass.
+- Prefill nsys (8k prompt, per 3072-token ubatch, GPU0): tile_mm 1.76 s, gemm_fold 0.85, allreduce 0.52 (f32 wire, 2 per layer:
+  the tensor-parallel minimum), QSA gather 0.46, fp32 sgemm 0.5 (hc_down M=320 under the fold threshold: cuBLAS fp32 already 6
+  TFLOPS, the fold kernel 5.6), FA 0.37, hc_post 0.24. GPUs ~93% busy during compute.
+- Host: set_inputs waits on the PLE scan in the first ubatches (~20 s per long prompt). Parallel readers do not help on a FUSE filesystem:
+  1 reader 1.5-1.6 GB/s, 2-8 readers (interleaved or segmented) 0.5-0.75 GB/s; an 8-segment scan took 52 s. Reverted.
+- tile_mm 80-row blocks (TM=5, M % 80 == 0): iq3_s +1%, iq4_nl -3%; kept (GGML_CUDA_TMM_TM=4 to disable).
+- Compute buffer at -ub 3072: 4570 MiB per card, live-set peak only ~2354 MiB (LLAMA_RESERVE_TOP now also prints the peak live set
+  and the buffer sizes); -ub 6144 wants 8 GB. Uniform tail-assembly sizes made it larger (4766): not the cause. In-place MoE
+  weighting (LLAMA_MOE_MUL_INPLACE) did not change it either (kept: removes a 300 MiB tensor).
+
+## 326 — 128k decode: slot loan (opt-in), topk_moe in registers, 128k KV preset; math check of 324/325
+
+- 128k measured (139264 ctx, -ub 3072, 85 slots, model-card sampling): prefill 335.4 t/s, decode 16.27 t/s, GPU0 peak 15071.
+  nsys of 128k decode: k_lru_fill ~12 ms/token, compute stream idle ~half the time -> decode is fill-bound at 85 slots. The
+  4.6 GB/card compute buffer (sized by prefill) sits idle during decode; -ub 1024 still needs 3.0 GB (context-bound).
+- Slot loan (LLAMA_MOE_LRU_LEND=<slots per layer>, LLAMA_MOE_LRU_LEND_HEAD=<MiB>, default 768): pools in VMM chunks, the chunks
+  of each pool's slots >= n_base mapped again behind a head as the compute buffer. Decide path uses all slots; a larger batch
+  empties the borrowed ones first (inclusive copies, fill copies in only, bit 31 of the fill list). 128k decode from the same
+  saved KV, seed 7: 85 slots 15.76 t/s -> 75 + 80 borrowed 19.41 t/s (+23%), generated text md5 identical (2b38a57509).
+  80 + 80 with a fresh 128k prefill: over the VRAM limit at GPU0 15317 (prefill pool growth ~750 MB on top of the static 14567).
+  75 + 80, head 512, fresh 128k prefill: prefill 356.2 t/s, decode 31.6 t/s, GPU0 peak 14697. CORRECTION: that run re-saved
+  the KV state, and on the new state the plain 85-slot config decodes at 30.54 t/s (loan 31.27, md5 identical e55db017ac).
+  The 15.8-19.4 t/s runs had ~2000 major faults per 128 tokens vs ~110-150 now: the decode of that continuation read PLE rows
+  (28.8 GB table, mmapped from a FUSE filesystem) from disk. So the loan's own gain at 128k is ~2.4%; the slow 128k decodes were PLE page
+  faults, not fills (the nsys fill-bound reading came from the same faulting state).
+- topk_moe: unrolled selects keep the per-lane arrays in registers (512 experts: 128 B stack -> 0), bit-exact, 578 eval cases.
+- probe.sh KV=1 (dec128.py): saves the 128k slot once (1.5 GB, 15 s), later decode tests restore it in ~2 s; md5 of the output.
+- Math check of 324/325 against the old math (env switches off, same build, 2 chunks): decode (-ub 1, q8_0 short-row) KLD
+  0.0276, PPL(Q)/PPL(base) 0.991 +- 0.011; prefill (-ub 3072, tile_mm TM=5 + per-token prep + in-place weighting) KLD 0.0170,
+  ratio 0.996 +- 0.004. Both at or under the Flash-Next summation-order floor (~0.026), PPL not worse.
+- llama-perplexity with the LRU hung once after its final estimate (killed by pid; seen on the committed build).
+
+## 327 — Flash-Next 128k: prefill 489 t/s, decode 32-34 t/s (11-04/05)
+
+128k = 139264 context, `-ub 3072`, 75 slots + 80 borrowed (slot loan), copy-engine fills, tail assembly, Q8_0 kinds as tails.
+Full 131072-token prompt: prefill 489.2 t/s (11-03: 335-400), decode 32.8 t/s; decode-only reruns of the saved 128k KV state
+32.8-34.2 t/s (11-03: 31.3), generated-text md5 identical (e55db017ac). GPU0 peak 14397 MiB, GPU1 13875 MiB.
+
+Kept (commits since 326):
+- QSA gather selection fused into one op (`ggml_qsa_gather_sel`, ~20 ops per attention layer -> 1), rank by counting.
+- Radix top-k: warp-parallel bin walk, then histogram + select in one launch per pass (12 -> 6 launches per top-k).
+- SCALE -> SILU fused (hyper-connection low rank); conv-state tail copied without a cont; GDN state gather skipped under the
+  meta backend; short-row matvecs stage with all loads in flight.
+- Meta backend: the MoE AllReduce waits past an in-place router weighting (it used to reduce the [n_embd, n_used, n_tokens]
+  expert outputs, 300 MiB per layer, before the sum). Prefill ubatch at depth 332.6 -> 419.3 t/s. Math check (same build,
+  GGML_META_AR_VIEW_ROOT=0 as base, -c 3072, 2 chunks, -ub 3072): KLD 0.0045, PPL(Q)/PPL(base) 0.9992 +- 0.0023, same top p
+  98.2%: under the Flash-Next summation-order floor (~0.026).
+- dsv4 hc_post / hc_pre: 2D/3D grids instead of 64-bit div/mod (prefill ubatch 431.1 -> 437.8 t/s, md5 identical).
+- tile_mm: two-block Q8_0 units (K % 128 == 64, the Q8_0 expert down at K = 320); Q8_0 expert kinds assemble as tails by
+  default, so those layers prefetch too.
+- mmvq: q8_0 few-row geometry (4 warps on 1 row) on by default (hc down 10240 -> 320): 128k decode ABBA 32.78 vs 31.80
+  (GGML_CUDA_Q8_SMALLM=0 restores the old geometry, =ab follows GGML_CUDA_AB_FILE).
+- GGML_CUDA_AB_FILE: runtime A/B switch (a file's presence) for ABBA within one server; dec128.py ABFILE/REPEAT/SEED/PFX.
+
+Opt-in or rejected (slower or no gain at 128k):
+- LLAMA_SPLIT_SHEXP=1 (shared expert split across GPUs: separate AllReduce), LLAMA_MOE_LRU_PF_ALL=1, LLAMA_MOE_LRU_PF_FIRST=1,
+  GGML_CUDA_TOPK_MOE_SORT=1, GGML_CUDA_PASCAL_FUSE_MM=1, CUDA graphs, MTP (loses even at short context: 23.1 vs 23.9),
+  layer split (28.5 t/s), predictive prefetch, multi-entry q8_1 cache.
+- LLAMA_QSA_GCHUNK=256: prefill 475.1 vs 489.2 t/s.
+- IQ3_S expert matvec geometry 8 rows x 4 warps (ABBA 31.53 vs 32.48) and 1 row x 2 warps (30.78 vs 31.35): default 2 x 2 stays.
+- Short-row (smallk) kernels: 24 loads per trip with a predicated tail (no change), 1 warp per block (31.45 vs 32.24).
+- Dense q8_0 matvec (Flash-Next GDN qkv/gate, ssm_out, attn_q; ~420 GB/s): 4 rows x 2 warps and 2 x 4 both slower in
+  test-backend-ops perf (e.g. 5120x2560 36.3 -> 37.9 / 37.1 us).
+
+Where decode time goes (nsys, 128k, per token per GPU): dense q8_0 matvecs ~6.9 ms, IQ3_S gate/up ~2.4, expert fills ~2.0,
+hc up ~2.0, q8_1 quantize ~1.5, IQ4_NL down ~1.3, AllReduce ~1.1, top-k ~1.0, indexer ~1.0, rms_norm ~1.4; ~3400 kernels per
+token, most of them 3-10 us.
+
+Later on 11-05 (decode, all bit-identical unless noted; 128k decode ABBA within one server, 16 passes where marked):
+- SCALE -> SILU -> hc up (q8_0, K = 320) in one kernel: silu and the q8_1 quantization inside the short-row kernel.
+- SWIGLU -> IQ4_NL routed-expert down in one kernel; SWIGLU -> one-column quantized MUL_MAT (shared-expert down, GDN output)
+  quantizes straight from the SWIGLU inputs: 34.04 vs 33.17 (16 passes).
+- Split-K f32 matvec for few rows and long K (hc inject 10240 -> 4, GDN alpha/beta 2560 -> 24): 34.02 vs 33.60 (fp32 order
+  differs, deterministic).
+- RMS_NORM -> MUL writes the next matvec's q8_1 activation into mmvq's cache (hc down): 33.22 vs 32.93 (16 passes).
+- The cached q8_1 activation is reused across weight types (shared + routed expert gate/up quantize once): 33.57 vs 33.29.
+- Short-row kernels stage weights with 16-byte loads: 34.32 vs 33.77 (16 passes).
+- All defaults, saved 128k KV, 6 passes: 34.31 t/s (33.9-34.4), md5 unchanged (e55db017ac). Rejected: 256-thread rms_norm
+  for 1024-4096 columns (no gain).
+
+27B gates on this build: tg256 33.50 +- 0.11 t/s, PPL 2.6093 +- 0.0198 (ppl-orig.txt, -c 4096, q4_0 KV), peak GPU0 14605 /
+GPU1 14083 MiB.
+
+## 328 — 27B decode on p100-moe: Q5_K_M broken by the SWIGLU handover fallback (fixed) (11-06)
+
+Decode-path check (`llama-perplexity -c 512 -ub 1`, gate corpus) against p100-optimizations 83a7f0839, the first one run
+on this branch: prefill perplexity cannot see the one-column kernels.
+- 27B Q5_K_M: PPL 494039 vs 2.6502. f762f3743's SWIGLU -> one-column MUL_MAT handover is declined by the dense FFN down
+  (q5_K takes the fp16 one-column path); the fallback redid the SWIGLU but kept mmvq-f16's cached activation of the stale
+  src1. Fixed: the fallback also invalidates that cache, and a weight that declined once is not offered again (the
+  first version ran that matmul twice per token). Q5_K_M decode PPL 2.6502, identical to p100-optimizations.
+- 27B Q6_K: decode PPL(Q) 3.9884 vs 3.9981 (KLD 0.0029 at -ub 1, identical at -ub 4). Both differences are summation
+  order: GGML_CUDA_Q8_SMALLM (q8_0 few-row geometry) and GGML_CUDA_MMVF_FEWROWS (f32 few-row matvec, the GDN alpha/beta);
+  with both =0 the result is identical to p100-optimizations. Not judged against an fp32 reference.
+- 27B Q6_K prefill (gate): PPL(Q) 2.609315, identical to p100-optimizations.
+
+## 330 — p100-moe: -sm tensor decode crash on Qwen3.6-35B-A3B (GDN state gather read a reused index) (11-18)
+
+Reported against p100-optimizations ae35056eb (llama-bench -sm tensor, tg128 after a depth restore: illegal address on
+device 1, 14 of 14 runs, two machines). That build predates 72a97be54, which fixed exactly this on p100-optimizations
+(build-rv6: pp512/tg32 at d2048 run). p100-moe crashed too, and earlier: tg32 at depth 0 already. Cause: aff8f78d2 counted
+the scheduler's split-input copy ("Meta(CUDA0,CUDA1)#rs_s_copy#0") as live because the scheduler flags those input +
+output, but it does that only with pipeline parallelism (n_copies > 1). llama-bench under -sm tensor has one copy, the
+flags are 0, and the allocator reused the index memory before the GDN kernel read it (GGML_CUDA_GDN_GATHER=0 ran; reading
+in place with the GET_ROWS still run crashed; registering but ignoring the index did not). The INPUT-flag test was unsound
+too: ggml-alloc protects only outputs.
+
+Now: live = output-flagged or a later user in the graph; otherwise the 4-byte row index is copied into a persistent
+per-context buffer and the kernel reads that (keeps aff8f78d2's skipped 1 MiB copy per GDN layer).
+- q36 Q4_K_M, 2 cards, -sm tensor, GRAPHS_PRE_VOLTA=3: pp512/tg128 at d0/2048/16384 all run: 1024/78.7, 966/78.2,
+  897/75.0 t/s.
+- Decode path (-c 512 -ub 1, 2 chunks, gate corpus): 4.4557 three runs. With GGML_CUDA_Q8_SMALLM=0 GGML_CUDA_MMVF_FEWROWS=0:
+  [1]2.9589 [2]4.4416, identical to p100-optimizations (build-rv6), so the in-place read is exact.
+- Open: GGML_CUDA_GDN_GATHER=0 on p100-moe is not run-to-run deterministic at -ub 1 under -sm tensor (4.4268, 4.4739);
+  the default path is. p100-optimizations is (4.4416 twice).
+
+## 331 — fnx (Megla123's engine, 397738d) on p100-moe: math checks and where the time goes (11-18)
+
+Baseline on our box (UD-IQ4_XS, 62 GB RAM, his bench.py, temp 0): fresh 54.0, edit 72.1 / 77.8, long read 718 t/s,
+write after 57.1. His README (IQ3_S, 96 GB): 66.5 / 110.7 / 115.8 / 1,012 / 61.5.
+
+Math (fnx/check: llama.cpp CPU fp32 reference, 2 prompts x 2000 tokens + 128 teacher-forced steps, windows of 5):
+his engine is at llama.cpp's own floor (llama.cpp batched vs CPU: code KL median 9.5e-5, his 8.6e-5; prose 6.2e-3 vs
+1.1e-2, the prose tail is a repetition loop where llama.cpp disagrees with itself as much). Each fp16 shortcut switched
+to fp32 (FNX_PF_F16ACC=0, FNX_RING_F32=1, the new FNX_PF_RING_F32=1, no --use_fast_math) moves logits ~10x less
+than the engine-vs-reference gap (vs all of them on: code KL median 3-6e-5). None kept on: no measured gain.
+softplus (log1pf), q8_1 correction sum (no weight type here reads it) and the L2 norm need no port.
+
+FNX_PF_RING_F32=1 (new, default off): the prompt path's card sums in fp32 words. Off: bit-identical to before.
+
+Profile (FNX_PROF): prompt chunk of 16,384 rows: expert gate/up 24%, down 13%, hc 13%, qkvz 11%, attention 9%, gdn 8%;
+the cuBLAS phases ~39%. Decode windows: experts 56-66%. The cold long read's gap to 1,000 t/s is the 28.8 GB PLE
+n-gram table (16 random 154-byte rows a token) read through ntfs-3g at ~10k rows/s: the same read with those pages
+cached ran at 989 t/s. Not an engine issue; the drive stays on ntfs-3g (user's call).
+
+## 332 — Flash-Next decode, ours vs Megla123's engine, per token (11-19)
+
+Short prompt, 300 tokens, model-card sampling, 140 slots, -c 16384 -ub 512, build-pm (p100-moe bbd2dc93a):
+| config | t/s |
+|---|---|
+| defaults (CE fills, no CUDA graphs) | 33.2-34.1 |
+| GGML_CUDA_LRU_CE=0 (SM fills) | 31.9-32.5 |
+| CE=0 + GGML_CUDA_GRAPHS_PRE_VOLTA=3 | 30.0-32.0 |
+CUDA graphs buy nothing (the threaded dispatch already hides launches), so making the CE fills capturable (his DmaBox
+mailbox) is not worth porting. His engine (FNX_PROF, our box): T=1 window 21.2 ms, T=2 28.7 ms (drafts 59% accepted).
+nsys of ours (GPU0, per token; nsys inflates idle): 2613 kernels, 25.7 ms busy. By part, ours vs his: hc ~6.6 vs 3.4 ms,
+dense q8_0 4.5 vs 4.0, experts + router + top-k + cache ~6.0 vs ~9.7 (his includes the shared expert), AllReduce 1.1 vs
+1.35, head 0.63 vs 0.62, small ops ~3.5 vs ~2.5. His split-layout q8_0 matvec (microbench) is ~10% faster than our mmvq
+on 5120x2560 / 2560x5120. Exit hang: llama-server with the LRU deadlocked on a futex after "cleaning up before exit"
+(killed; no backtrace, ptrace_scope 1).
+
+## 333 — GGML_OP_HC_MIX: the hyper-connection read in one op (Megla123's fused hc read, reimplemented for q8_0) (11-19)
+
+build_hc_mix (rms_norm per stream * w_norm, q8_0 down 10240 -> 320, silu(/hc), q8_0 up 320 -> 10240, mean_c xn * sigmoid(gate),
+f32 inject) as one op for windows of 1-8 tokens: three launches (down + inject partials per 256-column slice / reduce + lo as
+q8_1 / up + gate + mean) instead of rms_norm_mul_q8, mmvq down, smallk up, hc_pre and the inject matvec. The rms factor is applied
+after the dots, so x is quantized before it; fp32 sums in a fixed order (deterministic, a different order than the graph's).
+CPU reference in fp32 on the dequantized weights; test-backend-ops HC_MIX 11/11 (NMSE <= 5e-4). LLAMA_HC_MIX=0: unfused.
+- Per hc read (nsys, decode): 12.8 + 5.2 + 14.2 = 32 us vs ~47 us for the five kernels it replaces.
+- Decode (short prompt, 300 tokens, model-card sampling, seed 7): 34.1 -> 36.1-36.25 t/s (+6%).
+- Math: PENDING (fnx-math harness + decode-path KLD at the end of the session's work).
+
+Rejected the same day (slower in the real pipeline, though bit-exact):
+- topk_moe for 512 experts across 16 warps + a merge: 30.9 us (CPL 16) / 17.5 us standalone (CPL 5) vs 12-17 us. The ten argmax
+  rounds' shuffle chain is the floor either way; fusing router + top-k + plan (his router_route) is the way to save it.
+- k_lru_decide with its state (or only ids / slot ids) in shared memory: 18.3 us vs 11.2; decode 35.76 vs 36.06 t/s.
+
+## 334 — Flash-Next plain decode 11-20: slot-loan fix and exact fusions (36.1 -> 42.7 t/s short prompt)
+
+Short prompt (quick.sh: one load, greedy md5 of 128 tokens at temp 0 + two sampled 300-token chats), build-pm, 140 slots, -c 16384.
+Every kept change: greedy md5 unchanged (af870089eb15 with the loan; 7acd790038a7 is the no-loan text of the completion test).
+| change | t/s | kept |
+|---|---|---|
+| start (HC_MIX in, no loan) | 36.1 | |
+| 4e2c960bc slot loan's exclusive assembly sized pool + host slots (LEND 60) | 40.8 | yes (bug fix, see below) |
+| LEND 70 | 41.8 | config |
+| bcd665b87 GDN f32 alpha/beta + softplus/sigmoid in one launch | 41.86 | yes |
+| 362a5a84d mmvq q8_1 cache hits through reshapes (routed experts reuse the shared expert's quantized input) | 42.12 | yes |
+| 8c2f100f6 shared expert gate (1-row matvec + sigmoid + mul) in one launch | 42.70 | yes |
+| hc_post fused into HC_MIX | 39.1, md5 changed | no (qprof/hc-mix-post-rejected.patch) |
+| HC_MIX tile sizes HM_NG 8/16, HM_UPC 6/8/12 (op bench) | 31.3-31.8 vs 29.3 us | no |
+| CUDA graphs (GGML_CUDA_GRAPHS_PRE_VOLTA=3/1) | noise; mode 3 server hung at exit | no |
+
+The slot-loan bug (pre-existing, 11-19 build too): with LLAMA_MOE_LRU_LEND the exclusive [pool | host] assembly is n_expert + the
+borrowed slots long but was sized n_expert, so a prompt of 14+ tokens read experts out of range (llama-completion: illegal address
+in the MoE mmq; llama-server: a silently wrong prompt). The 43.5-44.3 t/s loan figures of 11-20 came from that broken prompt.
+
+Open: short-prompt prefill. Any ubatch of 14+ tokens assembles every host expert of every layer (~23 GB over PCIe at -ub 512):
+82 tokens 2.40 s (his engine ~0.85 s for 69). LLAMA_MOE_LRU_ZEROCOPY=1 gives 1.73 s but halves long prefill (11k: 218 -> 111 t/s);
+a batch-size threshold (zero-copy only for small ubatches) broke the slot-loan arena (a small zero-copy graph re-allocated its
+compute buffer off the arena, OOM even with those sizes reserved): reverted, qprof/zerocopy-threshold-rejected.patch.
+-ub 13 for short prompts (decide path): 7 t/s, no.
+
+HC_MIX math check (closes 333's PENDING), decode path: llama-perplexity, ppl-orig.txt, -c 512 --chunks 8, base = LLAMA_HC_MIX=0
+at -ub 1 (saved logits), 135 slots + LEND 56:
+| run | PPL(Q) | KLD | same top p |
+|---|---|---|---|
+| control: HC_MIX=0, -ub 1 again | 3.3052 | 0.000000 | 100.0 % |
+| floor: HC_MIX=0, -ub 4 (summation order only) | 3.3117 | 0.0372 +- 0.0023 | 94.56 % |
+| HC_MIX, -ub 1 | 3.2497 | 0.0403 +- 0.0038 | 94.31 % |
+| HC_MIX, -ub 2 (the MTP verify width) | 3.2400 | 0.0401 +- 0.0043 | 94.07 % |
+| HC_MIX, -ub 4 | 3.2806 | 0.0394 +- 0.0027 | 94.12 % |
+HC_MIX sits at the floor of a pure summation-order change (Flash-Next is that sensitive: see the KLD noise-floor note) and its
+PPL is no worse: no math regression.
+
+## 335 — Flash-Next MTP K=1 working beside the expert cache (11-21)
+
+Bench: qprof/mtpb.sh, one load, a warm-up + 6 sampled 300-token chats (3 prompts x seeds 1-6), model-card sampling, -c 16384,
+LLAMA_SPEC_SAMPLE_TEMP=1.0 LLAMA_SPEC_DRAFT_TOPK=20, --spec-draft-n-max 1. Run-to-run noise of this set: about +-2 t/s.
+Plain decode on the same set: 38.9 t/s (140 slots + LEND 70); 37.9-38.9 at 135 + LEND 56.
+| step | t/s | draft acceptance |
+|---|---|---|
+| draft experts on CPU (-cmoed), -ubd 16, LEND 56 (two draft passes a round) | 35.8 | 0.756 |
+| 63f870b0d meta backend: simple tensors reused on re-init (the draft context aborted with obj_new in its 2nd request) | - | - |
+| 33f1ca8d4 catch-up rows in the draft pass (one draft pass a round) | 39.1 | 0.757 |
+| e7d3a82c5 MTP graph: rows without an output skip FFN + head | 43.9 | 0.763 |
+| 42339bc36 draft vocab head (81920 rows q4_0) on GPU, full head + token_embd on CPU, MTP experts requantized IQ4_XS/IQ4_NL on GPU, 135 slots | 46.25 | 0.782 |
+| --spec-draft-n-max 2 --spec-draft-p-min 0.5 | 30.1 | 0.726 |
+
+VRAM per card: the loan arena must hold the -ub 512 compute buffer (3152 MiB), so LEND >= 54; the IQ4 draft experts (650 MiB a
+card) fit after the full head left the GPU and 5 base slots went (SLOTS 135). -ubd 16 keeps the draft below the op-offload
+threshold (at -ubd 64 its compute buffer copied the experts: 866 MiB).
+Round (host timeline, LLAMA_TL): verify 33.0 ms (2 tokens), draft 1.7 ms, the rest ~1.5 ms. GPU per round 30.8 ms busy; gaps:
+host between phases 2.8 ms, expert fill waits 1.4 ms, launch gaps 2.9 ms. His engine on our box (profile-nospec.json, K=1):
+54.0 / 60.1 / 60.4 t/s, verify round 27.2 ms GPU, draft 1.0 ms.
+K=2 loses: a 2-token rollback exceeds the recurrent snapshots, so the server restores a checkpoint and replays.
+Trap: -otd patterns are regex searches: 'output=CPU' also put blk.48.attn_output on the CPU (1 ms a draft pass); anchor them.
+Draft model file: /mnt/fast/p100-scratch/mtpq/mtp-exps-iq4xs.gguf (llama-quantize --allow-requantize --tensor-type
+"ffn_.*_exps=iq4_xs" from mtp-Qwen3.8-Flash-Next-Q8_0.gguf; down falls back to iq4_nl). Only the proposals change.
+
+## 336 — Flash-Next MTP soak, two serving fixes, zero-copy short prompts (11-21)
+
+Tests on p100-moe e05fe4590 (build-pm): test-backend-ops full suite 19679/19679 on both cards. Decode-path KLD after the
+multi-token gate experiment was reverted: as in 334. Plain greedy md5 af870089eb15 at 140+70 and 135+56.
+Soak (qprof/soak.sh, one MTP server, 24 requests: 8 short chats, prompts of 1545 / 2091 / 4479 tokens, a 1000-token answer,
+a 12-turn conversation with prompt-cache reuse) found:
+- 23fedbfa7: turn 5 of the conversation aborted (OOM): a 138-token prompt ubatch with no outputs on the MTP target (unmasked
+  nextn rows) planned a layout 55 MiB larger than the reserve and re-allocated beside the arena. With the loan off the arena
+  now takes it. (Reserving zero-output shapes did not help: a re-planned layout is not bounded by the reserved ones.)
+- e05fe4590: with that, the 11-20 zero-copy threshold works: ubatches <= 176 tokens read missing experts in place (crossover
+  measured: 150 tokens 1.97 vs 2.21 s, 200 tokens 2.33 vs 2.24 s). 82-token prompt 2.40 -> 1.83 s; 1364 / 11355 tokens
+  unchanged (194 / 220 t/s). Greedy md5 unchanged.
+| soak, same 24 requests (identical texts: same draft counts) | mean decode t/s | failures | VRAM per card peak |
+|---|---|---|---|
+| before 23fedbfa7 | - | 8 (server died at turn 5) | |
+| 23fedbfa7 | 43.50 | 0 | 15.8 / 16.1 GB |
+| + e05fe4590 zero-copy short prompts | 45.62 | 0 | 15.8 / 16.1 GB |
+The decode difference is NOT from zero-copy: ABBA on the 8 short chats, one build, LLAMA_MOE_LRU_ZEROCOPY=0 vs default:
+41.39 / 45.17 / 44.61 / 45.06 t/s. The first server load of a session decodes ~4 t/s slower (PLE rows and host experts not
+in the page cache yet); soak2 ran cold. Only the prefill gain is real.
+Rejected: GDN gate / shared-expert gate fusions for 2-4 tokens (verify 33.35 vs 32.93 ms, qprof/gates-multitoken-rejected.patch).
+
+## 337 — Flash-Next MTP vs plain: warm numbers, p-min, dedup, long context (11-21)
+
+Warm machine, qprof/mtpb.sh (6 chats): plain 39.30 (140 + LEND 70) / 39.80 (135 + LEND 56); MTP K=1 49.37 / 49.12 (+24%).
+His engine on the same box and prompt family: 54.0-60.4 (K=1). The 11-21 46.25 was a colder run.
+| tried | result | kept |
+|---|---|---|
+| --spec-draft-p-min 0.3 / 0.5 / 0.7 | 42.6 / 34.6 / 30.1 t/s (every 1 <-> 2 token switch rebuilds the meta graph, and even low-confidence drafts pay at a 1.41x verify) | no |
+| mul_mat_vec_q_moe: one block per distinct expert across the verify's tokens (GGML_CUDA_MOE_DEDUP, bit-exact, 934/934 MUL_MAT_ID) | verify 35.36 vs 32.91 ms (half the warps idle; little overlap) | no, qprof/moe-dedup-rejected.patch |
+Long context (-c 131072, a 71567-token prompt, 200 sampled tokens; the arena needs LEND >= 59 there: the compute buffer is
+3450 MiB): plain (115 + LEND 60) prefill 217 t/s, decode 33.28 t/s, 14.7 GB per card; MTP (110 + LEND 60) 28.9-32.9 t/s,
+15.3 / 15.6 GB. Per round at that depth: verify 46.3 ms (33.0 at 16k), draft 7.9 ms (1.7). The 2-token attention does not
+share its KV reads and the draft's one attention layer grows with depth: MTP pays only at short / mid context for now.
+Why MTP loses at depth (32k, nsys + per-ubatch host timing): GPU work per round grows only 30.8 -> 33.5 ms, but host gaps
+4.3 -> 15.4 ms. Both contexts' multi-token ubatches spend ~2.2-2.5 ms in build+alloc on every round at depth (0.1-0.2 ms at short
+context): the graph is reused, but the allocator re-plans it (input views whose size moves from round to round, ~1.4 a round,
+and the draft's 2 <-> 3 catch-up rows), and with several buffers that is a full scheduler reserve. Plain decode at depth is not
+affected (its reallocs are the prefill ubatches). Next: keep those input shapes stable (pad, or a constant draft row count).
+
+## 338 — QSA pool layout truncated on sequence edits: MTP wins at depth (11-21)
+
+The per-round host cost at depth was the pool layout (llama_memory_hybrid_idx::kpool_layout_update): every MTP rejection's seq_rm
+marked the sequence stale and the whole cell list + pool scan was rebuilt in both contexts (apply() 2-3.5 ms a ubatch at 32k,
+0.03 ms after). The cells below the lowest edited position are kept with the pools ending before it; checked against a full
+rebuild on every ubatch (LLAMA_KPOOL_TRUNCATE_CHECK=1) through a 32k run and the 24-request soak: identical.
+| 71567-token prompt, -c 131072, 200 tokens | t/s |
+|---|---|
+| plain (115 + LEND 60) | 33.28 |
+| MTP before (110 + LEND 60) | 28.9-32.9 |
+| MTP after | 40.69 |
+32k depth MTP 36.8-38.9 -> 40.7. Greedy md5 unchanged; soak 0 failures.
+
+## 339 — Flash-Next at 261k depth vs his engine; QSA view copies fixed (11-21)
+
+One 260,914-token prompt (Strata v0.2.9 docs + sources, his sweep's corpus), model-card sampling, -c 262144, both engines.
+| | ours (75 slots + LEND 80, -ub 2048, plain) | his (profile-cbd.json, spec 4 + lookup) |
+|---|---|---|
+| prefill | 294.8 t/s | 808.8 t/s |
+| first decode after the prefill | 16.05 t/s | 29.3 t/s |
+| decode, a later request (cached prompt) | 30.34 t/s | - (cache off) |
+| VRAM per card | 15397 / 15397 MiB | 15969 / 15969 MiB |
+Restored slot (no prefill in the process): decode 28.3 then 29.8 t/s, so the first-decode slump comes from the prefill
+(open; 250k: 9.7 t/s over the first 200 tokens). -ub 512 (the MTP config) prefilled at 190 t/s and ran out of memory at
+121k depth (compute buffer 3357 MiB > arena 3332).
+- 9871389f2: the cause of that growth was not ggml-alloc fragmentation (uniform slots: 7069 MiB; prefetch off: 6328) but the
+  scheduler copying each view of the host QSA pool mask as its own whole-graph input: 288 x 16 MiB at 262k / -ub 3072
+  (GGML_ALLOC_HWM=0 found them). Copied once and viewed: 262k loads at -ub 3072 / 4096 (14495 MiB per card), bit-exact
+  (md5 5efacf75e27f both ways), -ub 2048 prefill ABBA 305.6 vs 305.0.
+- Fast loop: kv/deep250k.bin (raw 250k prompt) + RESTORE_EACH + an 8k-token suffix (qprof/deep.py, deep.sh): one prefill
+  pass at depth in ~40 s instead of a 15-minute prefill. Noise ~±5% from ntfs-3g page faults (70-93k major faults a pass,
+  no block reads: the mmapped PLE table through FUSE).
+- -ub 4096 at 250k: 319.5 / 314.6 t/s vs -ub 2048 335.6 / 344.5 / 318.8: no gain. The cost is per token, not per pass.
+nsys at 250k, -ub 2048, per GPU, 18,635 prompt tokens: kernels 45.6 s of ~64 s (idle ~30%). tile_mm 12.3 s, lightning
+indexer 8.1 (f16 keys x f32 queries at the fp32 rate), gemm_fold 5.0, AllReduce 3.0, cuBLAS sgemm 2.8, get_rows 2.7 (the
+whole cache's indexer keys gathered per layer), flash_attn_tile 2.2, top-k 1.3; H2D 253 GiB (overlapped). Per token: ours
+3.4 ms wall / 2.45 ms kernels, his 1.24 ms wall. His indexer also selects per query (256-row groups only bound the score
+buffer); his dense prompt GEMMs accumulate in fp16 (FNX_PF_F16ACC, 595 -> 750 t/s by his notes), which we do not copy.
+
+## 340 — Flash-Next 261k: PLE scan cache off (prefill 294.8 -> 354.1 t/s, first decode 16.05 -> 29.36) (11-21)
+
+Per-ubatch host profile (LLAMA_UBATCH_PROFILE=2 EVERY=1) at 250k: GPU compute a steady ~5.1 s per 2048 tokens, but set_inputs 0.05 s to
+6.3 s (once 45.5 s), all in llm_graph_input_qwen4exp_ple (LLAMA_INPUT_PROF). LLAMA_PLE_SCAN_MIN=8192 (on in our test scripts, off by
+default in the code) streams the whole 28.8 GB PLE table through ntfs-3g per batch while the ubatches fault their rows from the same
+file; the scan was still running when decode began, so decode's PLE faults queued behind it (the first-decode slump; a restored slot
+never scans). Scan off, 8k-token passes at 250k: 321 / 328 / 317 / 310 t/s vs on 246 / 252 / 74 / 239. Fresh 260,914-token prompt,
+-ub 2048, 75 + LEND 80, plain: prefill 354.1 t/s (was 294.8), decode right after 29.36 t/s (was 16.05), next request 30.83; VRAM per
+card 14885 MiB. His engine: 808.8 / 29.3. Idle gaps in the scan-on nsys: 6.0 s before ubatch starts (the PLE stalls), 2.2 s before
+k_lru_remap (expert copies), so with the scan off the kernels (~2.2 ms a token at 250k) are the limit.
+
+## 341 — Flash-Next 260k prefill 354 -> 483-504 t/s (exact kernels, -ub 4096) (11-21)
+
+Fresh ~260k-token prompts (no cache), 75 slots + LEND 80, LEND_HEAD 1024, -ub 4096, -b 16384, plain: 482.7 and 503.5 t/s
+(OPTLOG 340: 354.1 at -ub 2048). VRAM per card 15935 MiB peak. His engine: 808.8. Work loop: op perf (test-backend-ops) +
+byte-identical op check (qprof/opdiff/diff.sh, ~5 s a run) per change, model md5 checks batched.
+| change | op result | math |
+|---|---|---|
+| dd303fb06 QSA indexer prefill shape as an fp32 GEMM (q4_0/q8_0/f16 keys) | 65600 pools x 128 queries 3841 -> 1544 us | byte-identical |
+| 3735aa85a tile_mm two blocks an SM / 96-column ID tiles | IQ3_S gate 4096 tok 18333 -> 17504 us | identical |
+| 5a82b14db, d949a9e99, bbf43bc0c, +prefetch, +rotation: tile_mm_rows (a thread per weight row; IQ4_NL 8x6, IQ3_S 160-row 10x3) | 4096 tok per GPU: IQ3_S gate 17420 -> 13288, IQ4_NL down 16323 -> 12909 us | byte-identical |
+| 4453bf868 get_rows_raw a thread per 16 bytes | 295k rows of 144 B 816 -> 199 us | byte-identical |
+| aed8b5b07 q4p attention for GQA multiples of 6 (gathered prefill: 24 q heads / 2 KV heads a card) | 2782 -> 1570 us a chunk | fp32 Q / sums (FLASH_ATTN_EXT 4184/4184) |
+| 1dae7cf52, 3fce34e31 QSA pool mask as a per-token range (I32 [2, n]) + meta backend subgraph fix | no 537 MB host mask per ubatch | model md5 identical on 3 passes |
+| -ub 4096 (fits after 9871389f2) | fast loop 345/318 -> 362/362 t/s | ubatch-dependent (as any -ub) |
+Rejected: tile_mm warp 8x4 remap, IQ3_S grid in smem, hc down via gemm_fold (6%), small-M f32 kernels (cuBLAS fine), IQ3_S
+per-step raw reload (spilled worse), launch bounds 1 for 160-row (spills anyway), IQ4_NL 8x4/8x5/8x7.
+Found: an op CUDA declines runs silently on the CPU (another summation order): the range mask's < 32-query chunks did.
+nsys at 250k, -ub 4096 (per token, card 0): kernels 1574 us (tile_mm_rows 388, gemm_fold 249, indexer 146, cuBLAS sgemm 162,
+q4p 66, AllReduce 33); inside a prompt the GPU is ~85% busy between multi-second host gaps at the server's context checkpoints
+(4 + n_ubatch and 4 tokens before the end: ~5 s each on a restored 250k slot) -- open. Sporadic stalls (decode 3 t/s) follow
+real disk reads (swap / page cache on a full 62 GB box).
+
+## 342 — Flash-Next 260k prefill 586 -> 633 t/s, first decode 35.2 (exact kernels, AllReduce on the copy engine) (11-22)
+
+Fresh 260,060-token prompt (no cache), 75 slots + LEND 80, LEND_HEAD 1024, -ub 4096, -b 16384, model-card sampling: prefill
+632.8 t/s, decode right after 35.2 t/s (his engine: 808.8 / 29.3). Loop: op perf + opdiff byte check per change, model md5 on the
+250k fast loop (qprof/ab.py, ABBA, knobs in one server). Every change below: model md5 identical.
+| change | op result | fast loop |
+|---|---|---|
+| 8f216b39b IQ4_XS experts (layer 2 gate/up) through tile_mm_rows + LRU tails | 20624 -> 14060 us | ~+1% (math: fp16 acts as the other layers) |
+| e88e6893d AllReduce > 1 MiB: f32 partial by cudaMemcpyPeerAsync (copy engine) | 40 MiB both ways 6.1 -> 4.3 ms isolated | 611.4 -> 616.4 |
+| 1ec0142ea tile_mm_prep grid-strides rows (8192-token ubatches crashed: grid.y > 65535) | - | - |
+| db4e49b77 MoE weighting + slot sum fused for in-place prefill graphs, unfused rounding | 5812 -> 1090 us a layer | +5% (3 ABBA runs) |
+| 9f9a7c443 rms_norm 1024..8192 cols by 256 threads playing the 1024-thread tree | 1460 -> 1208 us | - |
+| 7bb2a0f17 Q8_0 experts (5 down layers) through tile_mm_rows; warp skip past an expert's end | 15830 -> 11217 us | - |
+| 71060cbb9 AllReduce copies a chunked GEMM's partial chunk by chunk | - | 623.9 -> 627.3 |
+Rejected: double-buffered IQ4_NL rows kernel (255 regs, 12274 -> 19394 us); -ub 8192 (experts 2.68 -> 2.85 T MAC/s but an 800 MiB
+allocation at the prompt end fails at 262k even with 60 slots).
+Found: the MoE weighted-reduction fusion never matched prefill (in-place MUL: views point at the products); a first version raced
+(the output can land on the freed router weights). AllReduce copies share PCIe with ~3.4 GB/s of expert streaming (9.6 GB/s).
+Per layer at 4096 tokens (shallow, card 0): experts ~32 ms, fold GEMMs ~19, two AllReduces ~10 (copy 4.3 ms each + skew),
+replicated hc/router work ~22 (hc_post, rms, hc down/up, hc_pre, router: both GPUs do every token -- sequence parallelism would
+halve it), cuBLAS fp32 GEMMs run 5-6.7 TFLOPS (fine). His expert kernel: gu 3.45, down 3.07 T MAC/s; ours 2.68 / 2.73 at real
+routing, 3.35 / 3.07 at dense routing (weight loads cost only ~3%).
+
+## 343 — Flash-Next fresh 260k: PLE rows in one scan per prompt, gate/up pair, hc_post + norm fused (11-22, night)
+
+Correction to 342: its fresh "632.8 t/s / decode 35.2" ran a library still built with a timing probe (weight loads stubbed: the
+output was "4444..."); the probe's source was restored but the library not rebuilt. Valid fresh 260k numbers, same config:
+| build | fresh 260k prefill t/s | note |
+|---|---|---|
+| after 71060cbb9 (OPTLOG 342 commits) | 589.4, 540.1 (2nd run) | the 2nd run read 6.9 GB at random through ntfs-3g (PLE page faults) |
+| + 738b88013 gate/up pair, 768062b9a hc_post+norm, 22602d174 PLE prompt scan | 597.2 | batches a smooth 746 -> 535 t/s over depth; the scan reads 28 GB once |
+| change | op / model result | math |
+|---|---|---|
+| 738b88013 MoE gate/up MUL_MAT_IDs in one launch | 2 x 10.3 -> 22.1 ms incl. concat (opdiff); fast loop 647.0 -> 650.8 | byte-identical; a first version without the allocator-order checks produced garbage |
+| 768062b9a hc_post + next RMS norm (+ weight) in one kernel | 2560 x 2000: 6800 -> 4365 us | byte-identical (1024-thread tree replicated) |
+| 190138686 slot restore drops the file's pages | the 2.4 GB restore evicted PLE rows | - |
+| 22602d174 llama_prefetch_prompt: a prompt's PLE rows in ONE sequential scan | fresh 260k 589 / 540 -> 597 | only where rows are read from |
+Rejected: async AllReduce on a side stream with lazy waits (fast loop 643.1 -> 619.4: the spinning reduction blocks take SMs);
+sequence parallelism for the hc chain (the prefill subgraphs interleave PLE convolutions that mix tokens: not a token-local region).
+Probes (timing only): expert kernel without decode 8-14% faster, without the fp32 fold 5-10%, without weight loads 3%: the
+products and their two barriers a step run at ~40% of HFMA2 peak (gemm_fold's dense GEMM reaches ~75-80%).
+Measurement: the box has ~9 GB of file cache next to the 50 GB pinned pool; ab.py now warms each pair's suffix first, but swap-ins
+of the server's own pages (1.7 GB swapped) still add +-10% noise per pass.
+
+## 344 — Flash-Next fresh 260k 660.8 t/s; shared-expert gate/up on the fold GEMM (KLD 0.0177) (11-22 morning)
+
+| change | result | math |
+|---|---|---|
+| 370e18264 quantized dense matmuls >= 512 rows at >= 1024 tokens on the fold GEMM (shared-expert gate/up) | fast loop 653.8 -> 663.0 (3 ABBA pairs) | KLD 0.0177 vs fp32 (PPL base 1.9982, ppl-orig 8 x 4096); may move the 27B's 512..1023-row weights: gate at merge |
+Fresh 260,060-token prompt, current build: prefill 660.8 t/s (wall 395 s; batches 781 -> 604 t/s over depth; the PLE scan read 28 GB
+once). OPTLOG 343's 597.2 ran on a busier box (swap-ins); this number is the one to compare. His engine: 808.8.
+Found: his 808.8 profile sets FNX_PF_F16ACC=1, i.e. cuBLAS COMPUTE_16F (fp16 accumulation over all of K) for every dense prompt
+matmul including the hc latents, and fp16 sums between the cards (prefill.cu pf_gemm / PfRing). Ours: fp16 sums of <= 64-128
+products folded into fp32, fp32 hc down, fp32 AllReduce. Part of his speed is that arithmetic.
+Rejected again: async AllReduce at default priority (two more 3-pair runs: 0.992, 0.951).
+
+## 345 — Flash-Next first decode after a fresh 260k prompt: 16.8 -> 27.6 t/s with --cache-ram 0 (11-22)
+
+Fresh 260,060-token prompt + 128 forced tokens (ignore_eos, model-card sampling): with the server's default --cache-ram 8192 the
+saved prompt states pushed the box into swap (server 3.2 GB swapped; swap 1.4 -> 4.9 GB during one prompt with the PLE scan off):
+prefill 599.7 / decode 16.8 t/s (scan on), 534.8 / 5.2 (scan off). --cache-ram 0 (his engine runs --conversation-cache-mib 0):
+prefill 629.8, decode 27.6 t/s, no swap. His: 808.8 / 29.3. On this box (64 GB, ~50 GB pinned by the expert pool) a long-context
+Flash-Next server needs --cache-ram 0 (or a small value): a serving-flag change, outputs unchanged.
+PLE prompt scan threshold 32768 -> 131072 (a 40k prompt: 688 -> 705 t/s prefill without the 28 GB read).
+
+## 346 — hc down on the fold GEMM, top-k write pass, AllReduce copy deadlock fixed (11-22)
+
+| change | op | math |
+|---|---|---|
+| 8503dea44 AllReduce copy-engine sends by cudaMemcpyAsync (UVA), not cudaMemcpyPeerAsync | llama-perplexity hung on chunk 1 (copy serialized behind the peer's spinning kernel) | identical (PPL 2.5879 = CE off) |
+| 56f3a5493 fold GEMM from 320 rows (hc down) | 4345 -> 3859 us | KLD 0.0183, PPL 1.9971 -> 1.9952 |
+| 683b615b6 top_k_rowblock picks per warp segment | 540 -> 400 us (65600 x 128, k 512) | byte-identical, model md5 identical |
+Rejected: indexer gemm4 with 4 tokens a thread (2 blocks: spills, 17 ms; 1 block: 2005 vs 1534 us), 32-dim staging (1772 us).
+Fresh 260k + 128 tokens: prefill 617.4, decode 28.1 t/s (box noise +-5%; earlier runs 630-661). Decode warm at 250k: 27.7-34.4,
+median ~29-30 (his 29.3). Cold first requests after a restart 5-11 t/s (expert cache warm-up).
+
+## 347 — expert kernel occupancy probes; why the async AllReduce never overlapped (11-22)
+
+Expert kernel (IQ4_NL down, 4096 tokens a GPU, test-backend-ops perf):
+| variant | us | note |
+|---|---|---|
+| 8 x 6, 2 blocks an SM (254 regs, 25 KB smem) | 11421 | current |
+| same, forced to 1 block an SM (16 KB dynamic pad) | 18356 | occupancy matters: a 48 KB "128-value step" kernel is out |
+| 8 x 4 (174 regs) / 8 x 3 (138 regs) | 12074 / 13361 | fewer registers but less reuse: slower |
+So the kernel needs both its 8 x 6 tile and 2 blocks an SM; with 254 registers there is no room for a third block on sm_60.
+Async AllReduce: the wait log showed every graph waiting at node 0 (the 24-node lookahead always found the consumer); with a
+6-node window the waits are at nodes 0 / 2: the meta backend's skip_unrelated moves every independent mirrored node (the
+inject, the shared expert) before the AllReduce, leaving nothing after it. New switches for the test: GGML_META_AR_NO_SKIP=1,
+LLAMA_SHEXP_AFTER=1 (shared expert after the routed experts in prompt ubatches). The split handshake (1-block signal + plain sum,
+GGML_CUDA_AR_SPLIT=1) alone: 642.4 vs 642.1 t/s, md5 identical. The shared expert moved after the routed experts alone: no gain
+(675-681 before vs 522-669 after, noisy). ab.py now warms each suffix twice (first passes after a start were ~35% slow).
+Combined test (GGML_META_AR_NO_SKIP=1 + LLAMA_SHEXP_AFTER=1 + async + split handshake): 676.4 -> 668.6 t/s, waits still at
+nodes 0 / 2: no overlap. All reverted; the AllReduce stays synchronous (copy engine, chunked).
+Wait-point log (named): after the MoE AllReduce a prompt subgraph opens with the mirrored shared expert (gate, up, swiglu, down,
+gate mat-vec, sigmoid, mul) and then ADD ffn_out (the reader) at node 7; the 6-node lookahead waited at node 2, so only the gate/up
+matmuls overlapped (fast loop 604.1 -> 600.1). Next: a 4-node window (the longest fusion opening before a reader: SCALE, SIGMOID,
+SCALE, HC_POST). Prefill ubatches never run k_lru_fill (the 96 fills in the profile window were the pass's decode tokens).
+
+## 348 — small-op batch: prescale v10/v12, SwiGLU into the down prep, split tiles, small fold pairs, concat tree (11-22)
+
+Fast loop (250k depth, -ub 4096, same server, ab.py 2 pairs): new knobs off 608.7 t/s, on 626.6 t/s (B/A 1.029), md5 identical
+(29d612523a9c, k=1 suffix). Op checks (qprof/quick.sh, all IDENTICAL bytes):
+
+| change | op | before | after |
+|---|---|---|---|
+| prescale v10/v12 (K up to 12288) | hc down q8_0 320x4096x10240 | 3859 us | 3506 us |
+| SwiGLU folded into the MoE-down prep (GGML_CUDA_TMM_GLU, on) | down iq4_nl 4096 tok | 11758 | 11644 |
+| split tile lists (GGML_CUDA_TMM_SPLIT_TILES, on for IQ4_NL/Q8_0) | down iq4_nl 4096 tok | 11673 | 11465 |
+| same, IQ3_S r160 (off there) | gate/up iq3_s | 11395 | 11819 |
+| small fold pairs (GGML_CUDA_FOLD_PAIR_SMALL, on) | 2x q8_0 640x2560 | 2399 | 2399 (neutral, kept on: no VRAM cost) |
+| concat tree (GGML_CUDA_CONCAT_TREE, default OFF) | 16 chunks x 128 | 1537 | 600 |
+| hc_post+rms fusion skips view/noop nodes | hcpostrms reshape | — | identical; fires in more layers |
+
+Concat tree hung a 2-GPU llama-perplexity chunk (bisected: only knob that matters). Likely cause: two concat trees back to back,
+the fusion skipped the first tree's nodes without writing them. Fix in tree (walk must cover the whole run), untested, default off.
+Expert host-pool copy threaded (LLAMA_MOE_LRU_LOAD_THREADS, default 8): server load 258 s under swap pressure, no gain seen yet.
+Absolute level ~610-625 vs ~675 this morning: box was swapping (2.7 GB swapped, 9 GB available); recheck after a clean restart.
+
+## 349 — expert decode: I2F -> PRMT + FADD kept; IQ3_S half table reverted (11-22)
+
+Kept (e9645e489): IQ3_S/Q8_0 bytes to float as 2^23 + b by PRMT, minus 2^23 (exact). IQ3_S gate/up 2048 tok 6952 -> 6478 us,
+Q8_0 6930 -> 6878, byte-identical. Reverted: IQ3_S grid bytes (odd 1..15) as 8 per-sub-block halves picked by PRMT, sign by XOR:
+byte-identical but 6478 -> 7574 us (registers: the r160 kernel is at its limit). Concat tree on: model md5 identical, fast loop
+648.7 (off) vs 644.1 (on), noise. Clean-box server load 203 s (threaded copy is not the limit).
+
+## 350 — fp16 AllReduce wire (GGML_CUDA_AR_WIRE=2) rejected on Flash-Next (11-22)
+
+pplkld 2 chunks vs exact fp32 wire: PPL(Q)/PPL(base) 1.007618 +/- 0.003803 (2 sigma worse), KLD 0.020228, same top 95.19 %.
+Stays off (default 0). The wire is now a live knob, and the chunked CE path steps aside when it is on (A/B in one server).
+
+## 351 — expert decode: Q8_0 scale x q by HMUL2 kept, IQ4_NL pair-table HMUL2 reverted (11-22)
+
+d*q is exact in fp32, so half(d*1024) x half(q) in fp16 gives the same single rounding (|d| < 64, else the old fp32 path).
+Q8_0 bytes to half by PRMT (0x64bb = 1024 + (q^0x80), minus 1152): byte-identical, mmid q8_0 2560x2048x320 ABBA
+6252 -> ~6035 us (-3.4 %). IQ4_NL via a 256-entry half2 nibble-pair table: byte-identical but 6237 -> 6278 us (+0.7 %), reverted.
+
+## 352 — 2-GPU deadlock fixed: host fence after the in-kernel AllReduce enqueue + SASS modules preloaded (11-22)
+
+Symptom: GPU0 at 100 % / 41 W for good, GPU1 idle (Flash-Next server after a 16-token request + 32k, twice; a 4-layer
+Qwen3.6-35B-A3B on its first prefill batch, every time). gdb stacks (ptrace via an LD_PRELOAD prctl): one dispatch thread in a
+context-synchronizing driver call (CUDA's lazy module load at a kernel's first launch; our own cuModuleLoadData of the fold
+attention SASS on first use) while its GPU spun in the AllReduce for the peer; the peer's thread blocked on the driver lock in
+the cudaMemcpyAsync that enqueues its half. Fix: (1) the threaded dispatcher meets at its spin barrier after both halves are
+enqueued (GGML_META_AR_FENCE, default 1); (2) fattn-gemm / gemm-fold SASS modules load at backend creation. 35B mini: lazy
+loading hung 100 % before, 5/5 pass after, PPL identical in every run (58390.1833); tg128 515.3 -> 518.5 t/s (ABBA, no cost).
+Eager module loading alone also avoids case (1) but costs ~200 MiB per card and not (2) or other driver syncs.
+Found with the new testing suite (mini models, /mnt/fast/p100-scratch/testing-suite); the full-model gates never hit it.
+
+## 353 — batch-split dependence on MoE: pre-existing, not a regression (11-22)
+
+Qwen3.6-35B-A3B Q4_K_M, the same tokens scored in different ubatch sizes: at 260k depth (restored slot) batch 1 / 64 / 256 vs
+512 read KLD 0.066 / 0.093 / 0.059, same top ~93-94 %; at 2k depth batch 1 vs 512 KLD 0.11, so not depth / attention related.
+llama-perplexity -c 2048 --chunks 2, -ub 1 vs -ub 512 KLD: this branch 0.0323 (same top 92.7 %), release build 0.0313
+(93.3 %): the same on both. Cause: the small-batch (mmvq, q8_1 activations) and large-batch (mmq) expert paths round
+differently and router top-k flips amplify it; PPL is equal within noise either way (4.133 / 4.157 new, 4.198 / 4.144 rel).
+Restore of a saved slot is exact (batch 512 reproduces its golden, KLD 8e-6). realcheck goldens must use a fixed batch.
+Stock upstream (d327bf1f0, this branch's upstream base), same test: KLD 0.0334 (-sm tensor) / 0.0343 (-sm layer), same top
+91.8 %: inherent to llama.cpp's quantized MoE paths; ours (0.0323) is no worse.
+
+## 354 — LLAMA_MTP_MERGE_CATCHUP default 0: the merged catch-up changed the drafts (11-22)
+
+Release gate (27B Q6_K, qwen-server flags, model-card sampling, 3 prompts x 2 seeds x 300 tokens, ABBA vs the release build):
+merge on 36.9 t/s (mean of 37.89 / 35.84), acceptance 0.307, text md5 1ae21ead935e; release 42.4 t/s, 0.392, a9b65356f2d0.
+LLAMA_MTP_MERGE_CATCHUP=0: 44.28 / 44.43 t/s, acceptance 0.392, md5 a9b65356f2d0 = byte-identical to the release.
+So the merged pass does NOT give the separate pass's rows (the comment's claim); default flipped off, cause not chased.
+Plain decode tg256 ABBA: new 34.19 / 33.30, release 32.56 / 32.25 (+1.3 t/s). VRAM 14517 MiB per card both.
+Also: scripts/ui-assets.cmake accepts SvelteKit's split build (_app/immutable/entry/start.*.js + assets/*.css) and .mjs,
+backport of upstream's check: the HF "latest" UI bundle dropped bundle.js/css and every fresh build failed again.
+
+## 355 — Flash-Next 0-262k sweep with MTP; LLAMA_PLE_HOST default on; config finder reserves the MTP draft (11-23)
+
+Models moved to a 400 GiB ext4 partition (nvme0n1p3 at /mnt/fast/models): direct reads 3.3 GB/s vs 1.6 through ntfs-3g;
+Flash-Next server load 113-122 s warm-ish (was 3-10 min cold through ntfs-3g); realcheck Flash-Next load+run 302 -> 131 s.
+Flash-Next at 262144 with the MTP draft (mtp-exps-iq4xs, n-max 1): 75 slots + LEND 80 runs out of memory on GPU1 at the 32k step
+(draft compute pool, cuMemCreate); 65 + 80 runs the whole sweep, peak 15479 / 15739 MiB per card. One growing prompt, model-card
+sampling, 256 tokens a step (first point = the first request after a cold-ish load):
+| depth | prefill t/s (32k segment) | decode t/s (MTP) | acceptance |
+|---|---|---|---|
+| 0 | - | 15.15 (cold) | 0.80 |
+| 32k | 532.7 | 28.67 | 0.68 |
+| 64k | 543.0 | 29.15 | 0.65 |
+| 96k | 526.1 | 24.22 | 0.73 |
+| 128k | 525.9 | 28.72 | 0.76 |
+| 160k | 504.6 | 26.82 | 0.75 |
+| 192k | 497.5 | 27.45 | 0.83 |
+| 224k | 469.3 | 26.41 | 0.81 |
+| 252k | 453.4 | 23.06 | 0.75 |
+Plain (no draft, 75 + 80) segments in the same session: 754 / 747 / 600 / 738 t/s at 32-128k: the separate draft context
+prefills every prompt token on one card after the main pass (~28 % of prefill). Next for Flash-Next (deferred by the user):
+the MTP layer inside the main graph (one pass, both cards), KV + draft KV in host RAM (QSA reads 2048 rows a token).
+- LLAMA_PLE_HOST default on: the comment said "default on" but the code defaulted off; every measured run set it =1.
+- moe-autoconfig: MTP on by default (--no-mtp for plain; draft from --mtp or calib's mtp_draft): reserves 1250 MiB per card
+  (measured above: ~1150 over plain at the same slots) and prints the draft flags in the chosen command.
+- Testing suite (private, /mnt/fast/models/Testing Suite; not in the repo): step 1 mini models, step 2 every
+  model at its exact serving config (configs/models.json) at 0 context (MTP code / chat prompts, plain side check) and 260k (MTP
+  speed + accuracy vs golden), speed vs a stored baseline. 27B 260k accuracy: PPL 3.5382, golden reproduces (KLD 1e-05).
+## 328 (p100-optimizations) — community PRs #18, #19, #20 (11-06)
+
+- **#20** (maxlawrie, AMD board docs): not taken as a document; its IOMMU finding is a QUICKSTART footnote (iommu=pt).
+- **#19** (KaneQuah / Mrinohk, opt-in fp16 MoE prefill GEMM, `GGML_CUDA_P60_MOE_GEMM=1`): merged as submitted. Math,
+  Qwen3.6-35B-A3B requantized to Q4_K_M (no local model has K-quant experts), -c 4096 x 6, KLD against an fp32-math
+  version of the same GEMM: MMQ (default) 0.0184 / 0.0195 (ub 2048 / 512), PR 0.0135 / 0.0138, fp16 chains flushed every
+  8 or 4 k-pairs 0.0134-0.0137 (noise floor; not kept). The fp16 GEMM is closer to exact than MMQ's q8_1 activations.
+  Its small-batch kernel is bit-identical to the tile kernel (PPL(Q) equal to 6 places). Off by default: 27B unaffected.
+- **#18** (KaneQuah, GDN decode pre-ops in the GDN kernel): as submitted it corrupted decode (27B Q6_K -ub 1: KLD 0.088,
+  same top 90.0 %; Qwen3.6-35B-A3B one GPU: KLD 0.22). Its perplexity check ran at -ub 512, where it never fires. The
+  alpha and b mat-vecs ran ahead of the allocator's plan and b landed in alpha's buffer (free after the skipped ADD).
+  Reworked: the models build gate and beta first (their mat-vec fusion takes both), the kernel folds only the q/k l2
+  norms, in rms_norm_f32_warp's reduction order, and its output may not overlap anything it reads. 27B Q6_K -ub 1 and
+  -ub 4: PPL(Q) 3.998090 / 3.988525, identical to p100-optimizations; Q2_K_XL 35B-A3B identical. Op profile: -1.2 % op
+  time at decode. GDN_DECODE_FUSION gains mat-vec-produced alpha/b cases.
+- 27B Q6_K gate, prefill: PPL(Q) 2.609315 (identical) with #18 on and off.
+
+## 329 — upstream merge ca89968a2 (312 commits, 10-24 .. 11-06) (2026-11-06): kept
+
+13 conflicted files; how each overlap was resolved is in the merge commit message. Breaks the textual merge hid,
+all caught by the build: the q4p FA kernel lacked upstream's new `KV_rows` kernel argument, the qwen35 MTP K/V-only
+path used the old single K/V rotation (now per layer, #31073), and upstream's own MTP get_state/set_state
+duplicated ours (ours kept: position + row). Upstream's kv_rows attention (#29510) is MMA-only, so on sm_60 the
+probe declines it and our compact/dense mask path runs as before. Upstream's MoE layout rewrite (#31047) replaced
+our repeated-expert-id handling in MMQ/MMF (upstream keeps those tests disabled); the opt-in fp16 MoE GEMM
+(#19) was ported to its tile list (MUL_MAT_ID 949/949 with and without GGML_CUDA_P60_MOE_GEMM=1).
+
+Math, against saved logits of the pre-merge build (5ea43a7d9), 27B, -ctk/-ctv q4_0:
+
+| case | base PPL | merge PPL(Q) | KLD | same top | merge with 74bca3950 reverted |
+|---|---|---|---|---|---|
+| Q6_K -c 4096 x 8 | 2.7264 | 2.724466 | 0.001151 | 98.82 % | 2.726440, KLD -0.000006, 100 % |
+| Q6_K -c 512 x 8 -ub 1 | 3.9981 | 4.001762 | 0.002988 | 97.89 % | 3.998090, KLD 0, 100 % |
+| Q6_K -c 512 x 8 -ub 4 | 3.9885 | 3.994078 | 0.000885 | 98.92 % | |
+| Q5_K_M -c 512 x 8 -ub 1 | 4.0306 | 4.025916 | 0.001478 | 98.43 % | |
+
+Two upstream changes move numbers, both accuracy fixes, both kept:
+- 74bca3950 softplus `logf(1 + expf(x))` -> `log1pf(expf(x))` (CPU reference changed too): the Qwen3.8 GDN gate.
+  Against the fp32 reference (Q5_K_M -ub 1, rv/f32ref.kld, itself made with the old formula): KLD 0.001713 vs
+  0.001779 (+-0.00017), so no worse even on a reference biased toward the old formula.
+- 8fc037672 (#31247) q8_1 correction sum from the quantized values: reaches only the MTP head, whose weights are
+  Q4_0 (blk.64.*). The target is untouched (Q5_K_M -c 4096 x 8 vs an fp32 reference: identical, KLD 0.001219, with
+  and without it). Greedy MTP drafts give byte-identical text and acceptance to the base; the draft probabilities
+  move (spec log identical to the base with #31247 reverted). Simulated Q4_0 x q8_1 dot, K 5120: RMS error vs the
+  exact dot 0.58 with the quantized sum, 1.44 with the float sum. Sampled-draft (temp 1.0) texts differ from the
+  base for that reason only.
+Server (qwen-server flags at -c 65536): 3 chat turns, slot save / erase / restore, a branching turn (checkpoint
+restore + the kept-current shortcut); no-MTP greedy and greedy-draft MTP texts identical to the base.
+
+Speed, 27B Q6_K, ABBA twice (first run on warm cards, second on cold):
+
+| run | base tg256 | merge tg256 | base pp2048 | merge pp2048 |
+|---|---|---|---|---|
+| warm (rv6 um um rv6) | 29.15 | 29.35 | 450.6 | 450.7 |
+| cold (um rv6 rv6 um) | 32.52 | 32.66 | 495.3 | 497.2 |
+
+Gate on the merge (cold cards): tg256 33.39 +- 0.16, PPL 2.6086 (pre-merge 2.6093), full op suite 20062/20062 on
+both CUDA devices.
+
+## 356 — one main line: Pascal paths re-ported onto upstream 59b716523, Qwen4-35B-A3B tuned, p100-optimizations merged (12-04)
+
+Branch moe/upstream-1203 (p100-moe + upstream 59b716523, cdc45b07d) -> f91414c64. Commits: aca943b7b tests compile,
+69855c0e8 FA tile q4_0-direct + GQA-6 + fp32 VKQ fold, 9b3683541 FA vec GQA fold, 291a253ed GDN kernel + gather on
+upstream's replay GDN, 3275baf01 hc_mix merged inject, f91414c64 merge of p100-optimizations.
+
+**"internal AllReduce init failed" is not a regression.** The warning is in every log since September, release builds
+included: `ggml_cuda_ar_pipeline_init` returns null on cc < Volta with P2P, and the fork's Meta-backend P2P AllReduce
+takes over. 27B tg256 pre-merge (a85436b49) vs merged, ABAB: 34.42 / 34.34, 33.76 / 33.63. No change.
+
+**Pascal paths** (upstream's new FA ABI: typed pointers, element strides, KV_rows, indexed bias; upstream's replay GDN):
+- FA tile: block_q4_0 loaders for flash_attn_load_tile_impl (magic-number dequant), hs 256 ncols2 = 6 configs, the fp32
+  VKQ fold (np == 1 only; upstream's np > 1 rows keep fp16). Decode FA shapes (hs 256, GQA 6, q4_0, kv 2k..262k,
+  nb 1..16) equal the pre-merge build to the microsecond; GGML_CUDA_FA_TILE_Q4_0=0 makes nb=16 30-40 % slower.
+- FA vec GQA fold: ported; on these shapes another path wins on both builds (no timing change from the toggle).
+- GDN: p100-optimizations' kernel + upstream's replay (pending tokens replayed with the same arithmetic, rep.keep, fused
+  input stores, n_tokens 0 guarded); replay before the chunked prefill form runs into the state output first. The
+  chunked form now needs 16-byte aligned bases/strides (upstream's padded_v test: misaligned float4). Timings equal
+  pre-merge on every shared shape. State gather back on.
+- KLD, 27B -c 4096 x 8 vs release and vs pre-merge alike: 0.001128, same top 98.9 %, PPL ratio 0.9994. None of the
+  ported paths moves it (each toggled off: identical); it is upstream's math (the 27B's pp path).
+
+**Qwen4-35B-A3B** (qwen4exp, 16k, -sm tensor, MTP, model-card sampling; prompts fixed in q4/ab.sh):
+- MTP head is fine. Acceptance by depth: n-max 1 = 91 % code / 73 % chat; the second draft given the first ~55 % / ~35 %.
+  Chaining one MTP layer decays fast; LLAMA_MTP_CROP on/off identical (not the cause); our MTP graph = upstream's.
+- n-max sweep (tg t/s code / chat): 4 / p 0.2: 52.5 / 42.8; 3 / 0.2: 62.2 / 51.7; 2 / 0.2: 70.8 / 58.2; 1: 62.3 / 56.5;
+  2 / 0.5: 68.6 / 55.2; 4 / 0.7: 53.1 / 40.4. n-max 4 is slow even with few drafts: every draft step costs. -> n-max 2.
+- hc_mix fused for the merged [down | inject] q8_0 weight. Found on the way: upstream 2280f0fd1 moved the 1/hc from
+  build_hc_combine into the mix, so the fused op's inject was hc x too large after the merge (Flash-Next). Fixed.
+  ABAB vs LLAMA_HC_MIX=0 at n-max 2: code 71.6 / 74.3 vs 66.3 / 72.1, chat 56.2 / 61.1 vs 52.4 / 58.0.
+- Prefill: -b 2048 -ub 2048 1290 t/s (pp4096), -b 4096 -ub 2048 1312, -ub 1024 1097, -ub 512 845; -ub 4096 OOM.
+- Net vs the handoff baseline (51.7 / 47.0): ~72 / ~58 t/s.
+
+**Merge of p100-optimizations** (28 commits): conflict resolutions in the merge message; #18's matcher moved to fusion.cu,
+p60 MoE GEMM kept as the fallback behind p100-moe's tile GEMM.
+Gates, 27B: tg256 34.23 / 33.52 vs release 33.07 / 32.34 (ABAB); PPL 2.6085; GATED_DELTA_NET 109/109, HC_MIX 14/14,
+MUL_MAT_ID 1126/1126.
+
+Testing Suite on the merged build (f91414c64). Mini suite: every md5 CHANGED (upstream math), mini PPLs within 0.05 %
+(27B 9832.77 -> 9832.78, 35B 58390 -> 58410, Flash-Next 363988 -> 364055), slot restore exact on all. Real models
+(Qwen4 = Qwen4-35B-A3B now replaces the old Qwen3.6 35B in the real-model set, user 12-04):
+
+| model | 0 ctx code / chat (MTP) | plain | prefill 4k | 260k MTP (accept) | prefill 1.5k @260k | 260k accuracy | VRAM/card @260k MiB |
+|---|---|---|---|---|---|---|---|
+| 27B | 55.25 / 44.75 | 24.45 | 386.5 | 32.56 (0.654) | 146.5 | KLD 0.0011, same top 99.1 % | 15517 / 14665 |
+| Qwen4 | 61.46 / 55.14 | 52.76 | 536.9 | 41.20 (0.699) | 490.7 | PPL 3.9347 (golden written) | 15799 / 15799 |
+| Flash-Next | 36.55 / 38.13 | 33.29 | 351.4 | 30.87 (0.903) | 119.0 | PPL 4.0078 -> 4.0071, KLD 0.052, same top 94.5 % | 15467 / 15727 |
+
+Flash-Next's KLD: its top-10-of-512 routing amplifies upstream's rounding change (the 27B's 0.0011); PPL unchanged.
+The 27B prefill 4k / plain numbers came in under baseline/real.json (-17 % / -27 %) on hot cards after the 260k runs;
+tg256 on cold cards is +1.2 t/s over release, so not re-baselined (no --accept).
+Suite fixes on the way (Testing Suite, not in git): an MTP server can no longer restore slotcheck's plain slot
+(upstream rs_replay changes the recurrent state layout), so real.py makes slots-real/<m>-260k-mtp.bin once; real.py
+stops its server on any error (a leaked 27B server held the port and the next models queried it); tools/slotcheck was
+linked to build-pm's .so.0 regardless of LD_LIBRARY_PATH (rebuilt against the merged tree); Qwen4 scores at -b/-ub 128
+(2048 x 248k logits OOM beside 262k).
+Full op suite: aborted twice on CUDA0 at ~7-8.7k tests, neither in our paths. (1) RMS_NORM bf16: supports_op took upstream's
+bf16, norm.cu kept the fork's f32 kernels (cdc45b07d) -> supports_op now f32 only (bf16 runs on the CPU). (2) MUL_MAT nvfp4
+batched (cuBLAS path): no non-contiguous nvfp4 convert, same as upstream 59b716523 on sm_60; not fixed (no model here uses it).
+Follow-up (12-04 evening): the two full-suite aborts fixed and a third failure found and fixed. RMS_NORM bf16 -> CPU
+(39f6e61bc); a strided nvfp4 weight on the batched cuBLAS path is packed densely before converting (0cd757227); and
+a real fork bug: the Pascal gemm-fold pair launch skipped the partner's NVFP4 weight scale (the graph loop skips a
+paired partner, the scale is applied per MUL_MAT afterwards), MUL_MAT_FUSION_W4A8 nvfp4 n=40960 failed with varying
+error; scaled partners no longer pair (2711aea13). No served model carries weight scales, so outputs are unchanged.
+Full test-backend-ops: 23063/23063 on CUDA0 and CUDA1, 3/3 backends.
+Goldens refreshed for upstream's math (old ones in /mnt/fast/p100-scratch/goldens-pre-1204): suite.py --golden, then
+a check run reads SAME on all 5 mini models (deep restore exact, soaks ok 6 rounds). golden-real 27B / Flash-Next
+rewritten (PPL 3.5417 / 4.0071, same as the run before); Qwen4 at 260k vs its golden: KLD -5e-6, same top 100 %.

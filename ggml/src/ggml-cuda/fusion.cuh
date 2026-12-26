@@ -1,7 +1,33 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
+
+static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+    const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+    return a0 < b1 && b0 < a1;
+}
+
+// returns whether the write (out) nodes overwrite the read nodes in operation
+// may_alias is a src that the fused kernel reads completely before it writes over it,
+// a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
+// check_inputs: also check inputs (sources without an op): an out node can reuse the memory of an input that only the fused nodes read
+bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+                                          const int           node_idx,
+                                          const int           node_count,
+                                          const int *         out_nodes,
+                                          const int           out_count,
+                                          const ggml_tensor * may_alias    = nullptr,
+                                          const bool          check_inputs = false);
 
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
@@ -12,16 +38,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
-// Expertise fork (P100): ggml-cuda.cu helpers and fusion state of the fork's fusions
+// p100-series: shared between ggml-cuda.cu and fusion.cu
 #include <unordered_map>
-#include <utility>
-
-// true if a norm's ne[2]/ne[3] exceed the CUDA grid limit (the plain ops then run chunked)
-bool ggml_cuda_norm_too_wide(const ggml_tensor * t);
-
-// SSM_CONV nodes whose single-token CONCAT -> CPY -> SSM_CONV -> SILU chain was planned at the CONCAT
-// (ggml_cuda_try_fuse); cleared at the start of every graph compute
 std::unordered_map<const ggml_tensor *, std::pair<const ggml_tensor *, const ggml_tensor *>> & ggml_cuda_conv_decode_pending();
-
-// computes one node as ggml_cuda_graph_evaluate_and_capture would without fusion
-bool ggml_cuda_compute_forward_node(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
+bool ggml_cuda_mul_mat_is_cublas_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+bool ggml_cuda_try_gdn_state_gather(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
+bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
+bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_norm_too_wide(const ggml_tensor * t);

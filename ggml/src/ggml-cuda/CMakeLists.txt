@@ -116,6 +116,8 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # fork (Kmic P100 line): ggml-cuda.cu keeps its own MUL_MAT dispatch, so upstream's mm.cu (and the small-K path it calls) is not built
+    list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX ".*/(mm|mm-small-k)\\.cu$")
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")

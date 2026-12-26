@@ -78,6 +78,7 @@ struct llama_model_loader {
     size_t   n_bytes    = 0;
 
     bool use_mmap = false;
+    bool exceeds_ram = false; // the model files are larger than physical RAM (set by init_mappings)
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
@@ -106,6 +107,16 @@ struct llama_model_loader {
 
             const auto it = ranges.find(idx);
             return it == ranges.end() ? none : it->second;
+        }
+
+        size_t n_bytes() const {
+            size_t res = 0;
+            for (const auto & it : ranges) {
+                for (const auto & range : it.second) {
+                    res += range.second - range.first;
+                }
+            }
+            return res;
         }
 
         // lazy tensors are gathered on the host, so no offload setting applies to them

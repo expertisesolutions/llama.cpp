@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-qsa.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -942,6 +943,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
     },
+    [GGML_TYPE_PTQ1_0] = {
+        .type_name                = "ptq1_0",
+        .blck_size                = QK_PTQ1_0,
+        .type_size                = sizeof(block_ptq1_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_ptq1_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_ptq1_0_ref,
+    },
     [36] = { // GGML_TYPE_IQ4_NL_4_4
         .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",
         .blck_size                = 0,
@@ -999,6 +1008,8 @@ struct ggml_context {
 
     struct ggml_object * objects_begin;
     struct ggml_object * objects_end;
+
+    enum ggml_type compute_type;
 };
 
 //
@@ -1099,6 +1110,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "HC_MIX",
 
     "UNARY",
 
@@ -1115,6 +1127,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GLU",
 
+    "LRU_DECIDE",
+    "LRU_FILL",
+    "LRU_ASSEMBLE",
+    "LRU_HOST_MERGE",
     "SLEEP",
 
     "SIGMOID_BACK",
@@ -1122,7 +1138,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "KV_DEQ_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1218,6 +1234,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "hc_mix(x, w_norm, w_down, w_up, w_inject)",
 
     "unary(x)",
 
@@ -1233,6 +1250,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "lru_decide(ids,state)",
+    "pool[slot]=src[expert]",
+    "w[expert]=pool[slot]|src[expert]",
+    "experts[host]=host(x)",
 
     "sleep(x)",
 
@@ -1241,7 +1262,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "kv_deq_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1470,6 +1491,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q4_1:          wtype = GGML_TYPE_Q4_1;  break;
         case GGML_FTYPE_MOSTLY_Q1_0:          wtype = GGML_TYPE_Q1_0;  break;
         case GGML_FTYPE_MOSTLY_Q2_0:          wtype = GGML_TYPE_Q2_0;  break;
+        case GGML_FTYPE_MOSTLY_PTQ1_0:        wtype = GGML_TYPE_PTQ1_0; break;
         case GGML_FTYPE_MOSTLY_Q5_0:          wtype = GGML_TYPE_Q5_0;  break;
         case GGML_FTYPE_MOSTLY_Q5_1:          wtype = GGML_TYPE_Q5_1;  break;
         case GGML_FTYPE_MOSTLY_Q8_0:          wtype = GGML_TYPE_Q8_0;  break;
@@ -1675,6 +1697,7 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.n_objects          =*/ 0,
         /*.objects_begin      =*/ NULL,
         /*.objects_end        =*/ NULL,
+        /*.compute_type       =*/ GGML_TYPE_F32,
     };
 
     GGML_ASSERT(ctx->mem_buffer != NULL);
@@ -1737,6 +1760,29 @@ size_t ggml_get_max_tensor_size(const struct ggml_context * ctx) {
     }
 
     return max_size;
+}
+
+void ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type) {
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_BF16);
+    ctx->compute_type = type;
+}
+
+enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx) {
+    return ctx->compute_type;
+}
+
+void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type) {
+    GGML_ASSERT(tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_BF16);
+    GGML_ASSERT(tensor->data == NULL && tensor->buffer == NULL && tensor->view_src == NULL);
+
+    // the result is contiguous, so its strides follow from the new type
+    tensor->type  = type;
+    tensor->nb[0] = ggml_type_size(type);
+    tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/ggml_blck_size(type));
+    for (int i = 2; i < GGML_MAX_DIMS; i++) {
+        tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3433,7 +3479,7 @@ struct ggml_tensor * ggml_mul_mat_ext(
     GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
 
     const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, ctx->compute_type, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT;
     result->src[0] = a;
@@ -3518,7 +3564,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
 
     const int64_t ne[4] = { as->ne[1], ids->ne[0], b->ne[2], 1 };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, ctx->compute_type, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT_ID;
     result->src[0] = as;
@@ -4091,6 +4137,62 @@ struct ggml_tensor * ggml_get_rows(
         type = a->type;
     }
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, a->ne[0], b->ne[0], b->ne[1], b->ne[2]);
+
+    result->op     = GGML_OP_GET_ROWS;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    return result;
+}
+
+#include <sys/stat.h>
+
+int32_t ggml_knob_i32(const char * name, int32_t def) {
+    static const char * path = NULL;
+    static int path_init = 0;
+    if (!path_init) { path = getenv("GGML_KNOB_FILE"); path_init = 1; }
+    if (path != NULL) {
+        // the file's text, re-read when its mtime changes (checked at most every 50 ms); readers race benignly on a stale copy
+        static char text[4096];
+        static int64_t last_check = 0;
+        static int64_t last_mtime = -1;
+        const int64_t now = ggml_time_us();
+        if (now - last_check > 50000) {
+            last_check = now;
+            struct stat st;
+            const int64_t mt = stat(path, &st) == 0 ? (int64_t) st.st_mtime*1000000000LL + (int64_t) st.st_mtim.tv_nsec : -2;
+            if (mt != last_mtime) {
+                last_mtime = mt;
+                text[0] = 0;
+                FILE * f = mt >= 0 ? fopen(path, "r") : NULL;
+                if (f) { const size_t n = fread(text, 1, sizeof(text) - 1, f); text[n] = 0; fclose(f); }
+            }
+        }
+        const size_t ln = strlen(name);
+        for (const char * p = text; *p; ) {
+            if (strncmp(p, name, ln) == 0 && p[ln] == '=') {
+                return (int32_t) atoi(p + ln + 1);
+            }
+            p = strchr(p, '\n');
+            if (!p) break;
+            ++p;
+        }
+    }
+    const char * e = getenv(name);
+    return e ? (int32_t) atoi(e) : def;
+}
+
+struct ggml_tensor * ggml_get_rows_raw(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b) {
+    GGML_ASSERT(ggml_is_quantized(a->type));
+    GGML_ASSERT(a->ne[2] == b->ne[1]);
+    GGML_ASSERT(a->ne[3] == b->ne[2]);
+    GGML_ASSERT(b->ne[3] == 1);
+    GGML_ASSERT(b->type == GGML_TYPE_I32);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, a->type, a->ne[0], b->ne[0], b->ne[1], b->ne[2]);
 
     result->op     = GGML_OP_GET_ROWS;
     result->src[0] = a;
@@ -5461,7 +5563,7 @@ static struct ggml_tensor * ggml_fill_impl(
     struct ggml_tensor  * a,
     float                 c,
     bool                  inplace) {
-    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16);
+    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16);
     GGML_ASSERT(ggml_is_contiguous(a));
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
@@ -5868,6 +5970,7 @@ struct ggml_tensor * ggml_ssm_conv(
         struct ggml_tensor  * c) {
     GGML_ASSERT(ggml_is_3d(sx));
     GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(sx->type == GGML_TYPE_F32 || sx->type == GGML_TYPE_F16 || sx->type == GGML_TYPE_BF16);
 
     const int64_t d_conv  = c->ne[0];
     const int64_t d_inner = c->ne[1];
@@ -5879,7 +5982,7 @@ struct ggml_tensor * ggml_ssm_conv(
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(n_t >= 0);
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, sx->type, d_inner, n_t, n_s);
 
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
@@ -6206,6 +6309,187 @@ struct ggml_tensor * ggml_rwkv_wkv7(
     result->src[6] = state;
 
     return result;
+}
+
+// p100-series MoE expert cache (moe-lru), see p100-docs/MOE.md
+
+struct ggml_tensor * ggml_lru_decide(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * state,
+        int32_t               n_expert,
+        int32_t               n_slot) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(state->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nelements(state) >= (int64_t) n_expert + 2 * n_slot + 3);
+
+    const int64_t ne[1] = { ggml_nelements(ids) + 3 * (int64_t) n_slot + 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, 1, ne);
+
+    ggml_set_op_params_i32(result, 0, n_expert);
+    ggml_set_op_params_i32(result, 1, n_slot);
+
+    result->op     = GGML_OP_LRU_DECIDE;
+    result->src[0] = ids;
+    result->src[1] = state;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lru_fill(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * fill_list,
+        struct ggml_tensor  * src,
+        struct ggml_tensor  * pool) {
+    struct ggml_tensor * result = ggml_view_tensor(ctx, pool);
+
+    ggml_set_op_params(result, &src, sizeof(src));
+    // op param 2: the decide's id count = an upper bound on the fills (fill_list is a view of the decide output
+    // [slot ids (n_ids) | fill list (2*n_slot + 1)]); the backend sizes the fill grid by it
+    const int64_t n_ids = fill_list->view_src ? fill_list->view_src->ne[0] - fill_list->ne[0] : 0;
+    ggml_set_op_params_i32(result, 2, (int32_t) n_ids);
+    // op param 3: exclusive cache (the decide's state carries the expert -> host slot map): the fill swaps
+    const struct ggml_tensor * dec = fill_list->view_src;
+    int32_t swap = 0;
+    if (dec != NULL && dec->op == GGML_OP_LRU_DECIDE) {
+        const int64_t n_expert = ggml_get_op_params_i32(dec, 0), n_slot = ggml_get_op_params_i32(dec, 1);
+        swap = ggml_nelements(dec->src[1]) >= 2 * n_expert + 2 * n_slot + 3;
+    }
+    ggml_set_op_params_i32(result, 3, swap);
+    // op param 7: exclusive (host pool laid out per device: [device][host slot][slice]); set even when a refill clears swap
+    ggml_set_op_params_i32(result, 7, swap);
+    result->op     = GGML_OP_LRU_FILL;
+    result->src[0] = fill_list;
+    result->src[1] = pool;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lru_assemble(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * src,
+        struct ggml_tensor  * pool,
+        int64_t               n_expert) {
+    GGML_ASSERT(state->type == GGML_TYPE_I32);
+    GGML_ASSERT(src->type == pool->type && src->ne[0] == pool->ne[0] && src->ne[1] == pool->ne[1]);
+    GGML_ASSERT(ggml_nelements(state) >= n_expert + 2 * pool->ne[2] + 3);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, pool->type, pool->ne[0], pool->ne[1], n_expert);
+
+    ggml_set_op_params(result, &src, sizeof(src));
+    result->op     = GGML_OP_LRU_ASSEMBLE;
+    result->src[0] = state;
+    result->src[1] = pool;
+
+    return result;
+}
+
+// op params: decide [0] n_expert [1] n_slot [2..3] ctrl [4] layer; fill [0..1] src [2] n_ids [3] swap [4..5] ctrl [6] layer;
+// assemble [0..1] src [2..3] ctrl [4] layer
+struct ggml_tensor * ggml_lru_remap(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state, int32_t n_expert, int32_t n_slot) {
+    struct ggml_tensor * r = ggml_lru_decide(ctx, ids, state, n_expert, n_slot);
+    ggml_set_op_params_i32(r, 5, 1);   // remap only
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_decide_ext(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_decide(ctx, ids, state, n_expert, n_slot);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_decide_tail(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer, int32_t tail) {
+    // tail < 0: a prefetch decide (p100-series LLAMA_MOE_LRU_PF): fills only, on the backend's side stream, no keep flags used
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && state->type == GGML_TYPE_I32 && tail != 0);
+    GGML_ASSERT(ggml_nelements(state) >= (int64_t) n_expert + 2 * n_slot + 3);
+    const int64_t ne[1] = { 2 * ggml_nelements(ids) + 3 * (int64_t) n_slot + 1 };   // slots | fill list | keep flags
+    struct ggml_tensor * r = ggml_new_tensor(ctx, GGML_TYPE_I32, 1, ne);
+    ggml_set_op_params_i32(r, 0, n_expert);
+    ggml_set_op_params_i32(r, 1, n_slot);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    ggml_set_op_params_i32(r, 6, tail);
+    r->op     = GGML_OP_LRU_DECIDE;
+    r->src[0] = ids;
+    r->src[1] = state;
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_decide_host(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        int32_t n_expert, int32_t n_slot, int32_t layer, struct ggml_tensor * x,
+        int32_t max_fill, struct ggml_lru_host_req * req, int32_t writer, int32_t every) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[1] == ids->ne[1]);
+    GGML_ASSERT(ids->ne[1] <= GGML_LRU_HOST_MAX_TOK && max_fill >= 0 && req != NULL);
+    struct ggml_tensor * r = ggml_lru_decide_ext(ctx, ids, state, n_expert, n_slot, NULL, layer);
+    ggml_set_op_params_i32(r, 8, max_fill + 1);   // 0 = no host misses (every other decide)
+    memcpy((char *) r->op_params + 40, &req, sizeof(req));
+    ggml_set_op_params_i32(r, 12, writer);
+    ggml_set_op_params_i32(r, 13, every);   // also every every-th miss (0: only past max_fill)
+    r->src[2] = x;
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_host_merge(
+        struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * dec,
+        struct ggml_lru_host_req * req, int32_t writer) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && dec->op == GGML_OP_LRU_DECIDE);
+    struct ggml_tensor * r = ggml_view_tensor(ctx, experts);
+    memcpy(r->op_params, &req, sizeof(req));
+    ggml_set_op_params_i32(r, 2, writer);
+    r->op     = GGML_OP_LRU_HOST_MERGE;
+    r->src[0] = experts;
+    r->src[1] = dec;
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_fill_ext(
+        struct ggml_context * ctx, struct ggml_tensor * fill_list, struct ggml_tensor * src, struct ggml_tensor * pool,
+        struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_fill(ctx, fill_list, src, pool);
+    if (ctrl != NULL) {
+        ggml_set_op_params_i32(r, 3, 0);   // refill: no write-back
+    }
+    memcpy((char *) r->op_params + 16, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 6, layer);
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_assemble_ext(
+        struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+        int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_assemble(ctx, state, src, pool, n_expert);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_assemble_tail(
+        struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+        int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    GGML_ASSERT(n_expert > pool->ne[2]);
+    struct ggml_tensor * r = ggml_lru_assemble_ext(ctx, state, src, pool, n_expert - pool->ne[2], ctrl, layer);
+    ggml_set_op_params_i32(r, 5, 1);   // tail: host part only
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_assemble_zerocopy(
+        struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+        int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    // the tail is read in place from the (device-mapped, pinned) host pool: the result is a small placeholder (it still orders the
+    // host-slot waits before the matmul); op param 6 = the number of host experts behind it
+    GGML_ASSERT(n_expert > pool->ne[2]);
+    struct ggml_tensor * r = ggml_lru_assemble_ext(ctx, state, src, pool, 1, ctrl, layer);
+    ggml_set_op_params_i32(r, 5, 1);
+    ggml_set_op_params_i32(r, 6, (int32_t) (n_expert - pool->ne[2]));
+    return r;
 }
 
 // ggml_unary
@@ -6616,9 +6900,9 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(ggml_is_contiguous(beta));
     GGML_ASSERT(ggml_is_contiguous(state));
 
-    GGML_ASSERT(q->type == GGML_TYPE_F32);
-    GGML_ASSERT(k->type == GGML_TYPE_F32);
-    GGML_ASSERT(v->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16);
+    GGML_ASSERT(k->type == q->type);
+    GGML_ASSERT(v->type == q->type);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
     GGML_ASSERT(state->type == GGML_TYPE_F32);
@@ -6718,9 +7002,10 @@ struct ggml_tensor * ggml_lightning_indexer(
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
+    // mask: F16 [n_kv, n_tokens] (0 / -inf per key), or I32 [2, n_tokens]: a token sees keys [lo, hi) (0), the rest -inf
+    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(   mask->ne[0] == (mask->type == GGML_TYPE_I32 ? 2 : k->ne[2]));
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6802,8 +7087,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         struct ggml_tensor  * weights,
         float                 scale,
         bool                  gated) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+    GGML_ASSERT(weights->type == x->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -6822,7 +7107,7 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     }
     GGML_ASSERT(weights->ne[3] == 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, x->type, n_embd, n_tokens);
 
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, gated ? 1 : 0);
@@ -6849,6 +7134,41 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
 }
 
+// ggml_hc_mix
+
+struct ggml_tensor * ggml_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * w_inject,
+        float                 eps) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32);
+    const int64_t n_embd = x->ne[0], hc = x->ne[1], n_tokens = x->ne[2];
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(w_norm) == n_embd*hc);
+    // w_down is [down] (lr rows), or the merged [down | inject] (lr + hc rows) with w_inject null
+    GGML_ASSERT(w_down->ne[0] == n_embd*hc && w_up->ne[1] == n_embd*hc &&
+                (w_up->ne[0] == w_down->ne[1] || (w_inject == NULL && w_down->ne[1] == w_up->ne[0] + hc)));
+    GGML_ASSERT(w_inject == NULL || (w_inject->type == GGML_TYPE_F32 && w_inject->ne[0] == n_embd*hc && w_inject->ne[1] == hc));
+
+    // [mixed (n_embd x n_tokens) | inject (hc x n_tokens)], both contiguous
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_embd + hc)*n_tokens);
+
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_tokens);
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = w_norm;
+    result->src[2] = w_down;
+    result->src[3] = w_up;
+    result->src[4] = w_inject;
+
+    return result;
+}
+
 // ggml_dsv4_hc_post
 
 struct ggml_tensor * ggml_dsv4_hc_post(
@@ -6857,9 +7177,9 @@ struct ggml_tensor * ggml_dsv4_hc_post(
         struct ggml_tensor  * residual,
         struct ggml_tensor  * post,
         struct ggml_tensor  * comb) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+    GGML_ASSERT(x->type == residual->type);
+    GGML_ASSERT(post->type == residual->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
@@ -6879,14 +7199,14 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     GGML_ASSERT(post->ne[3] == 1);
 
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(comb->type == residual->type);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
         GGML_ASSERT(comb->ne[2] == n_tokens);
         GGML_ASSERT(comb->ne[3] == 1);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, residual->type, n_embd, hc, n_tokens);
 
     result->op     = GGML_OP_DSV4_HC_POST;
     result->src[0] = x;
@@ -6935,6 +7255,42 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// p100-series: fused QSA gather selection, see ggml-qsa.h
+struct ggml_tensor * ggml_qsa_gather_sel(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail,
+        int                   n_kv,
+        int                   n_gpad,
+        int                   mode,
+        enum ggml_type        mtype) {
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32 && tail->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_k->ne[2] == 1 && top_k->ne[3] == 1);
+    GGML_ASSERT(score->ne[1] == top_k->ne[1] && tail->ne[1] == top_k->ne[1]);
+    GGML_ASSERT(pool_idxs->ne[1] == score->ne[0]);
+    GGML_ASSERT(top_k->nb[0] == sizeof(int32_t) && score->nb[0] == sizeof(float));
+    GGML_ASSERT(pool_idxs->nb[0] == sizeof(int32_t) && tail->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(pool_idxs->ne[0]*top_k->ne[0] + tail->ne[0] <= n_gpad);
+    GGML_ASSERT(mode == 0 || mtype == GGML_TYPE_F16 || mtype == GGML_TYPE_F32);
+
+    const int64_t nt = top_k->ne[1];
+    struct ggml_tensor * result = mode == 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_gpad, nt)
+                                            : ggml_new_tensor_4d(ctx, mtype, n_gpad, 1, 1, nt);
+    const int32_t params[] = { GGML_QSA_SEL_MAGIC, mode, n_kv };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = pool_idxs;
+    result->src[3] = tail;
 
     return result;
 }
@@ -8115,8 +8471,9 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
             return false;
         }
 
+        // start at the node itself: ggml_cast uses itself as src[1]
         int subgraph_uses = 0;
-        for (int j = i + 1; j < count; ++j) {
+        for (int j = i; j < count; ++j) {
             const struct ggml_tensor * other_node = cgraph->nodes[node_idxs[j]];
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; src_idx++) {
                 if (other_node->src[src_idx] == node) {
@@ -8424,6 +8781,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q6_K:    result = quantize_q6_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ1_0:   result = quantize_tq1_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_0:   result = quantize_tq2_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PTQ1_0:  result = quantize_ptq1_0 (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XXS: result = quantize_iq2_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XS:  result = quantize_iq2_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ3_XXS: result = quantize_iq3_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

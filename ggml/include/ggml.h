@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef GGML_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BUILD
 #            define GGML_API __declspec(dllexport) extern
 #        else
@@ -260,7 +260,8 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -317,6 +318,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:
@@ -415,6 +417,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_HC_MIX,
 
         GGML_OP_UNARY,
 
@@ -431,6 +434,10 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_LRU_DECIDE,
+        GGML_OP_LRU_FILL,
+        GGML_OP_LRU_ASSEMBLE,
+        GGML_OP_LRU_HOST_MERGE,
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
@@ -668,6 +675,22 @@ extern "C" {
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
 
+    // type of the results of the ops that compute new activations, for now only MUL_MAT and MUL_MAT_ID
+    // ggml_conv_1d, ggml_conv_2d, ggml_conv_3d and their _dw variants are built on MUL_MAT, so their results follow it too
+    // GGML_TYPE_F32 (default) or GGML_TYPE_BF16; to keep one op in F32, set F32 before it and set the type back after it
+    // not every backend supports a BF16 result or every op that reads one: check with ggml_backend_dev_supports_op before using BF16
+    GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
+    GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
+
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16, for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
+
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
             enum   ggml_type type,
@@ -894,6 +917,7 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // argmax along rows
+    // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
@@ -1583,6 +1607,17 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_get_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // data
+            struct ggml_tensor  * b); // row indices
+
+    // the rows of a quantized tensor copied as they are (the result has a's type, no dequantization)
+    // p100-series measuring aid: a runtime knob. GGML_KNOB_FILE=<path> holds NAME=VALUE lines (re-read when it changes, checked at
+    // most every 50 ms); a name not in the file falls back to the environment variable of that name, then to def. Lets one server
+    // alternate code paths between requests (qprof/deep.py AB mode) instead of a reload per setting.
+    GGML_API int32_t ggml_knob_i32(const char * name, int32_t def);
+
+    GGML_API struct ggml_tensor * ggml_get_rows_raw(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // data, quantized
             struct ggml_tensor  * b); // row indices
 
     GGML_API struct ggml_tensor * ggml_get_rows_back(
@@ -2371,6 +2406,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // sx is F32, F16 or BF16, the result has the type of sx
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2465,6 +2501,145 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * state);
 
+    // p100-series MoE expert cache (moe-lru): see p100-docs/MOE.md
+    // LRU expert cache, decode path (single token or a small verification
+    // batch such as speculative decoding). n_used below is the router's
+    // top-k (llama-side name: n_expert_used).
+    //
+    // The persistent LRU state is one i32 tensor updated in place (like the
+    // KV cache, it has to survive across graph executions):
+    //   [0, n_expert)                    owner:  expert -> slot, -1 if none
+    //   [n_expert, n_expert + n_slot)    slot owner: slot -> expert, -1 if free
+    //   [n_expert + n_slot, +2*n_slot)   last_use: tick of the last use per slot
+    //   [n_expert + 2*n_slot]            tick: logical clock for last_use,
+    //                                       +1 per decide call
+    //   [n_expert + 2*n_slot + 1]        cumulative ids  (stats)
+    //   [n_expert + 2*n_slot + 2]        cumulative fills (stats)
+    //
+    // ggml_lru_decide: looks up the ids in the LRU state, refreshes recency,
+    // evicts the least recently used slot for every miss. Duplicate experts
+    // within the batch share one slot. The caller must guarantee
+    // n_tokens * n_used <= n_slot so the batch fits.
+    // ids: i32 [n_used, n_tokens]  router top-k expert ids per token
+    // returns one flat i32 tensor, laid out as [slot ids | fill list]:
+    //   [0, n_used*n_tokens)             slot id per input id, valid after fill
+    //   [n_used*n_tokens, +3*n_slot)     fill list: (expert, slot, host slot) triples (host slot = expert unless exclusive)
+    //   [n_used*n_tokens + 3*n_slot]     fill count this call (the position is
+    //                                     capacity-derived so views of the two
+    //                                     regions keep a fixed shape)
+    GGML_API struct ggml_tensor * ggml_lru_decide(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * state,
+            int32_t               n_expert,
+            int32_t               n_slot);
+
+    // ggml_lru_fill: copies whole entries named in the fill list from src
+    // (device-readable host memory) into pool slots. src is not stored as a
+    // graph source: a pointer to the tensor is captured in the op params at
+    // build time (the tensor object must outlive the graphs), and the fill
+    // kernel reads it in place. fill_list is the fill-list region of the
+    // decide output (a view), which orders the fill after the decide.
+    // Returns a view of the pool: consuming it as the weights orders the
+    // reader after the fills.
+    GGML_API struct ggml_tensor * ggml_lru_fill(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * fill_list,
+            struct ggml_tensor  * src,
+            struct ggml_tensor  * pool);
+
+    // ggml_lru_assemble: builds the full expert tensor [ne0, ne1, n_expert] in device memory for a large batch (prefill) that
+    // does not fit the pool: experts the LRU state maps to a slot are copied from the pool, the others are read from src
+    // (device-readable host memory, captured by pointer like ggml_lru_fill). The state is only read. Under a device split
+    // the result has the pool's split, so every device assembles its own slice.
+    GGML_API struct ggml_tensor * ggml_lru_assemble(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * src,
+            struct ggml_tensor  * pool,
+            int64_t               n_expert);
+
+    // Exclusive LRU with disk refill: the GPU drops a miss's victim instead of writing it back; a host thread refills the
+    // victim's host slot from the (mapped) model weights. Shared through device-readable host memory:
+    //   entries  [cap][4]            ring of (layer, victim, host slot, step) logged by the decide on device 0
+    //   content  [n_layer][n_host]   expert whose bytes a host slot holds (set by the host after the copy); every reader
+    //                                of a host slot waits until it holds the expert it wants
+    //   done     [n_dev][n_layer]    fill launches finished per device and layer (+kinds per launch); the host overwrites a
+    //                                slot only after every device finished the fill of the step that freed it
+    //   mode     [n_dev][cap]        hybrid: per device and entry, 1 = this device wrote the victim back itself (swap, chosen
+    //                                when the ring backlog >= swap_backlog), 0 = left to the host; the host copies from the
+    //                                model if any device left it (identical bytes), else only publishes the content
+    //   lcount   [16]                per-device count of logged entries (the ring index; one counter per device across all
+    //                                layers -- each device's decides run in order on its stream, so only it touches its counter)
+    struct ggml_lru_ctrl {
+        volatile uint32_t head;   // written by the GPU
+        volatile uint32_t tail;   // written by the host
+        uint32_t cap, n_layer, n_host, n_dev;
+        int32_t  * entries;
+        int32_t  * content;
+        uint32_t * done;
+        int32_t  * mode;
+        uint32_t swap_backlog;
+        volatile uint32_t lcount[16];
+    };
+
+    // exclusive cache: map router expert ids to the assembled [pool slots | host slots] layout (slot if pooled, else
+    // n_slot + host slot); no state change. Same output layout as ggml_lru_decide (take a view of the first n_ids values).
+    GGML_API struct ggml_tensor * ggml_lru_remap(
+            struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state, int32_t n_expert, int32_t n_slot);
+
+    // ggml_lru_decide_ext with route-tail skip: a missing expert that every entry of the batch ranks >= tail (0-based position in the
+    // descending top-k) is neither filled nor computed -- its entries read the same token's rank-0 slot and get keep = 0. The output
+    // gains n_ids int32 keep flags (1 = keep, 0 = skipped) after the fill list.
+    GGML_API struct ggml_tensor * ggml_lru_decide_tail(
+            struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+            int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer, int32_t tail);
+    GGML_API struct ggml_tensor * ggml_lru_decide_ext(
+            struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+            int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer);
+    // Host-computed misses (exclusive cache, decode): beyond max_fill fills per call a missing expert is neither filled nor
+    // computed on the GPU (slot -1: the matmuls write zeros); the decide lists it in a request in device-readable host memory
+    // together with the activations, a host thread pool computes it from its host slot, and ggml_lru_host_merge writes the
+    // result into the expert outputs. Every routed expert is still computed exactly once.
+    // One request per pooled layer; seq/done hand it over (GPU bumps seq after writing, the host sets done = seq).
+    #define GGML_LRU_HOST_MAX_TOK 8
+    struct ggml_lru_host_req {
+        volatile uint32_t seq;      // written by the GPU after the payload
+        volatile uint32_t done;     // written by the host after out[] (or by the GPU when nothing goes to the host)
+        volatile int32_t  n_tok;
+        volatile int32_t  n_ent;
+        int32_t  n_embd, max_ent;
+        int32_t  * ent;             // [max_ent][3]: (entry = token*n_used + k, expert, host slot)
+        float    * x;               // [GGML_LRU_HOST_MAX_TOK][n_embd] the layer's MoE input
+        float    * out;             // [max_ent][n_embd] unweighted expert outputs
+    };
+    // writer: 1 = only device 0 writes the request and merges (tensor split: the expert outputs are partial sums that are
+    // all-reduced after the experts), 2 = the device that runs the layer does (one device per layer)
+    GGML_API struct ggml_tensor * ggml_lru_decide_host(
+            struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+            int32_t n_expert, int32_t n_slot, int32_t layer, struct ggml_tensor * x,
+            int32_t max_fill, struct ggml_lru_host_req * req, int32_t writer, int32_t every);
+    // in place on the expert outputs [n_embd, n_used, n_tokens] (before the router weights): waits for the request and writes
+    // out[j] into entry ent[j][0]. dec orders it after the decide.
+    GGML_API struct ggml_tensor * ggml_lru_host_merge(
+            struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * dec,
+            struct ggml_lru_host_req * req, int32_t writer);
+    GGML_API struct ggml_tensor * ggml_lru_fill_ext(
+            struct ggml_context * ctx, struct ggml_tensor * fill_list, struct ggml_tensor * src, struct ggml_tensor * pool,
+            struct ggml_lru_ctrl * ctrl, int32_t layer);
+    GGML_API struct ggml_tensor * ggml_lru_assemble_ext(
+            struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+            int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer);
+    // p100-series: the same assembly with only the host part ([n_slot, n_expert) of the [pool | host] layout, n_expert - n_slot
+    // experts): MUL_MAT_ID reads ids < n_slot from the pool (src[1]) and the rest from this tensor (CUDA tile path only)
+    // ... and with the tail read in place from the host pool by the tile MUL_MAT_ID (no copy, no assembled tensor)
+    GGML_API struct ggml_tensor * ggml_lru_assemble_zerocopy(
+            struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+            int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer);
+    GGML_API struct ggml_tensor * ggml_lru_assemble_tail(
+            struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+            int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer);
+
     /* Solves a specific equation of the form Ax=B, where A is a triangular matrix
     *  without zeroes on the diagonal (i.e. invertible).
     *  B can have any number of columns, but must have the same number of rows as A
@@ -2495,6 +2670,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
@@ -2586,6 +2763,21 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * gate,
             float                 scale);
+
+    // hc_mix (Qwen3.8-Flash-Next hyper-connection read, build_hc_mix in one op): x [n_embd, hc, n_tokens],
+    //   w_norm [n_embd*hc] (f32), w_down [n_embd*hc, lr], w_up [lr, n_embd*hc], w_inject [n_embd*hc, hc] (f32) or NULL
+    //   xn  = rms_norm per stream (eps) * w_norm;  lo = silu((w_down . xn) / hc);  gate = w_up . lo
+    //   -> 1D [(n_embd + hc)*n_tokens]: first mixed [n_embd, n_tokens] = mean_h xn_h * sigmoid(gate_h), then inject
+    //      [hc, n_tokens] = w_inject . xn (0 without w_inject)
+    //
+    GGML_API struct ggml_tensor * ggml_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * w_inject,
+            float                 eps);
 
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]

@@ -5,7 +5,10 @@ This directory holds container recipes for the llama-server images of the P100, 
 ## Single source tree
 
 The source of every image is the branch `expertise-main`.
-Its base is Kmic-68 `p100-optimizations`, commit `7461904d` (upstream `d327bf1f0`, b11869, 2026-10-24). Our patches sit on top of that base.
+Since the merge `0418221b2` (2026-12-26) its base is Kmic-68 `p100-optimizations` `4990369e6` with upstream `237d04487` and PR #35579 merged; see
+"Where we are now" in `FORK.md`. Before it, the base was Kmic `7461904d` (upstream `d327bf1f0`, b11869, 2026-10-24).
+The image and commit statements below describe the images built from `cd31a80d0` and older. Images of `0418221b2` or later are experiments until
+the production checks listed in `FORK.md` are done.
 The older branch `storage-operations` is not a build source anymore. See "Older build inputs".
 
 The P100 image and the 3090 image compile the same tree. The recipes apply no patches: all patches are commits in the branch.

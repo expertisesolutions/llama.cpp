@@ -23,6 +23,13 @@
 // Phase 2 (gdn2_main): per (value head, 64-column half, seq), chunk-serial.
 //   The trailing K-1 tokens (keep_rs snapshots) run through the plain recurrence.
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include <cstdint>
 #include <cstdlib>
 #include <cuda_runtime.h>
