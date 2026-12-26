@@ -70,6 +70,8 @@ list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/ar-rank\\.cu$")
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(tile-mm|mmid-bounds)\\.cu$")
 # hc-mix: the HC_MIX kernels (32-lane shuffle masks); HIP reports the op unsupported, the CPU backend runs it.
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/hc-mix\\.cu$")
+# moe-lru: the MoE expert cache (CUDA driver stream memory operations, __ldcg); HIP reports the LRU ops unsupported.
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/moe-lru\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")

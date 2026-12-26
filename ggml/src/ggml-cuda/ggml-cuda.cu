@@ -1113,6 +1113,7 @@ static ggml_cuda_lend_dev g_lend[GGML_CUDA_MAX_DEVICES];
 static int  g_lend_base    = 0;      // > 0: new CUDA buffers are VMM chunks; pool tensors in them lend slots >= g_lend_base
 static bool g_lend_compute = false;  // the compute buffer reservation is running: a buffer that fits takes the arena
 
+#if !defined(GGML_USE_HIP)
 static CUmemAllocationProp ggml_cuda_lend_prop(int device) {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -1277,6 +1278,14 @@ int ggml_backend_cuda_lend_active(void) {
     }
     return n;
 }
+#else
+// HIP: no slot loan. The VMM chunk code above does integer arithmetic on CUdeviceptr (a void * under HIP), and the loan only serves
+// the CUDA-only MoE expert cache (moe-lru.cu): its entry points are not exported for HIP, so g_lend_base stays 0 and g_lend_compute
+// false, and every buffer is a plain cudaMalloc buffer.
+static ggml_cuda_lend_vmm_buf * ggml_cuda_lend_vmm_alloc(int, size_t) { return nullptr; }
+static void ggml_cuda_lend_vmm_free(int, ggml_cuda_lend_vmm_buf *) { GGML_ABORT("slot loan is CUDA-only"); }
+static void ggml_cuda_lend_note_tensor(int, const ggml_tensor *) {}
+#endif // !defined(GGML_USE_HIP)
 
 // cuda buffer
 
@@ -5563,7 +5572,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_LRU_FILL:
         case GGML_OP_LRU_ASSEMBLE:
         case GGML_OP_LRU_HOST_MERGE:
+#if defined(GGML_USE_HIP)
+            return false; // moe-lru.cu is CUDA-only (see moe-lru.cuh)
+#else
             return true;
+#endif // defined(GGML_USE_HIP)
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -6331,6 +6344,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_copy_batch") == 0) {
         return (void *)ggml_backend_cuda_copy_batch;
     }
+#if !defined(GGML_USE_HIP)
     if (strcmp(name, "ggml_backend_cuda_lend_pools") == 0) {
         return (void *)ggml_backend_cuda_lend_pools;
     }
@@ -6343,6 +6357,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_lend_active") == 0) {
         return (void *)ggml_backend_cuda_lend_active;
     }
+#endif // !defined(GGML_USE_HIP)
     return nullptr;
 }
 
