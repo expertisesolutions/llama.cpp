@@ -66,6 +66,8 @@ list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(fattn-gemm|gemm-fold|gdn-chunke
 # p100-series sources that are CUDA-only (their headers stub them out under HIP, so callers keep the generic route):
 # ar-rank: two-GPU P2P AllReduce written in PTX (ld/st.volatile.global, %globaltimer) and __ldcg.
 list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/ar-rank\\.cu$")
+# tile-mm, mmid-bounds: the Pascal tile GEMM and its ids helper (32-lane shuffle / ballot masks).
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*/(tile-mm|mmid-bounds)\\.cu$")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
